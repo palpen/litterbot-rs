@@ -129,6 +129,36 @@ Enable the `camera` feature for native WebRTC media reception. It builds the bun
 
 For native streaming, start a `camera::CameraStream` with the camera client and read negotiated tracks using `next_track()`. `camera::DecodedTrack` exposes H.264 video as RGB pixels and Opus or G.711 audio as PCM samples. The `CameraStream` API documentation includes a complete example.
 
+## Benchmarks
+
+The Rust MCP server used **91% less resident memory** after reading device data and initialized in **5.22 ms** on an Apple M4. With a simulated 50 ms network delay, the median single-device response time fell by **4.6%**, from 55.91 ms to 53.36 ms.
+
+| Median per server process | Python | Rust |
+| --- | ---: | ---: |
+| Launch to MCP initialization | 348.77 ms | 5.22 ms |
+| Idle resident memory | 102.59 MiB | 6.17 MiB |
+| Resident memory after device reads | 103.90 MiB | 9.53 MiB |
+| Peak resident memory during device tests | 103.90 MiB | 9.63 MiB |
+
+### Request latency and throughput
+
+| Workload | Python median | Rust median | Python calls/s | Rust calls/s |
+| --- | ---: | ---: | ---: | ---: |
+| MCP ping | 0.313 ms | 0.010 ms | 3,148 | 88,015 |
+| List 37 tools | 0.544 ms | 0.148 ms | 1,598 | 4,579 |
+| Read one LR5 status | 0.656 ms | 0.179 ms | 1,443 | 4,943 |
+| Refresh six robots | 1.478 ms | 0.398 ms | 637 | 2,088 |
+| Fetch 100 activity records | 1.110 ms | 0.259 ms | 809 | 2,678 |
+| Read one LR5 status with 50 ms added delay | 55.914 ms | 53.360 ms | 18.0 | 18.7 |
+
+### Test conditions
+
+The benchmark compared [pylitterbot at d5bdcf9](https://github.com/natekspencer/pylitterbot/tree/d5bdcf9bb1566901e7c671b19e808c5e27325736) on Python 3.14.5 with MCP 2.3.0 and [litterbot-rs at 43a2208](https://github.com/palpen/litterbot-rs/tree/43a220842cfd36d9a13f4b9c526844bb2631bcae) built in release mode with default features. The Mac had a 10-core Apple M4, 16 GiB of memory and macOS 27.2.1.
+
+- After warmup, the harness alternated server order over 10 paired rounds per configuration and timed 16,500 requests in total. Each server handled one request at a time over stdio. Throughput includes client-side response validation. Latency ends when the client receives the response.
+- Startup, idle memory, ping and tool discovery used the unmodified servers. Startup included launching a fresh process with a warm filesystem. Memory figures cover only the MCP server process.
+- Device tests used isolated builds with synthetic tokens and the same six robot fixtures served over local HTTP. The delayed test added 50 ms to each status request. Live Whisker sign-in, internet latency, physical commands and camera streaming were outside the benchmark.
+
 ## Verification and attribution
 
 The test suite includes six Python-derived device snapshots, 60 LR4 and LR5 status cases, simulated cloud requests and WebSocket updates, a local WebRTC peer, and a subprocess test of the MCP server. It can run without Whisker credentials. The source and test fixtures derived from pylitterbot retain the upstream [MIT license](LICENSE).
