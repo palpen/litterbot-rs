@@ -1,265 +1,124 @@
-# pylitterbot
+# Litterbot for Rust
 
-[![PyPI - Version](https://img.shields.io/pypi/v/pylitterbot?style=for-the-badge)](https://pypi.org/project/pylitterbot/)
-[![Buy Me A Coffee/Beer](https://img.shields.io/badge/Buy_Me_A_☕/🍺-F16061?style=for-the-badge&logo=ko-fi&logoColor=white&labelColor=grey)](https://ko-fi.com/natekspencer)
-[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor_💜-6f42c1?style=for-the-badge&logo=github&logoColor=white&labelColor=grey)](https://github.com/sponsors/natekspencer)
-[![Purchase Litter-Robot](https://img.shields.io/badge/Buy_a_Litter--Robot-Save_$50-lightgrey?style=for-the-badge&labelColor=grey)](https://share.litter-robot.com/x/YZ325z)
+An asynchronous Rust client and stdio MCP server for the Whisker cloud API. This port follows [pylitterbot at d5bdcf9](https://github.com/natekspencer/pylitterbot/tree/d5bdcf9bb1566901e7c671b19e808c5e27325736). It supports Litter-Robot 3 Connect, Litter-Robot 4, Litter-Robot 5 and 5 Pro, and Feeder-Robot. Whisker’s API is unofficial and can change independently of the client.
 
-[![GitHub License](https://img.shields.io/github/license/natekspencer/pylitterbot?style=flat-square)](LICENSE)
-[![PyPI - Python Version](https://img.shields.io/pypi/pyversions/pylitterbot?style=flat-square)](https://pypi.org/project/pylitterbot/)
-![Pepy Total Downloads](https://img.shields.io/pepy/dt/pylitterbot?style=flat-square)
-![PyPI - Downloads](https://img.shields.io/pypi/dm/pylitterbot?style=flat-square)
+## Build and run
 
-Python package for controlling Whisker connected self-cleaning litter boxes and feeders.
+Install a stable Rust toolchain with Cargo. From this directory, build the server and run its tests.
 
-This is an unofficial API for controlling various Whisker automated robots. It currently supports Litter-Robot 3 (with connect), Litter-Robot 4, Litter-Robot 5 (including the Litter-Robot 5 Pro camera) and Feeder-Robot.
-
-## Disclaimer
-
-This API is experimental and was reverse-engineered by monitoring network traffic and decompiling source code from the Whisker app since no public API is currently available at this time. It may cease to work at any time. Use at your own risk.
-
-## Installation
-
-Install using pip
-
-```bash
-pip install pylitterbot
+```sh
+cargo build --locked --release --bin pylitterbot-mcp
+cargo test --locked
 ```
 
-To include the MCP server for AI assistant integration:
+To list devices and pets, set `LITTER_ROBOT_USERNAME` and `LITTER_ROBOT_PASSWORD` in your environment and run the read-only example.
 
-```bash
-pip install pylitterbot[mcp]
+```sh
+cargo run --locked --example list
 ```
 
-To include live video streaming for the Litter-Robot 5 Pro camera:
+## Use the library
 
-```bash
-pip install 'pylitterbot[camera]'
+Add the crate as a path dependency in your Rust application.
+
+```toml
+[dependencies]
+litterbot = { path = "../litterbot" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Alternatively, clone the repository and run
+```rust
+use litterbot::{Account, Family};
 
-```bash
-uv sync
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut account = Account::login(
+        &std::env::var("LITTER_ROBOT_USERNAME")?,
+        &std::env::var("LITTER_ROBOT_PASSWORD")?,
+    ).await?;
+    account.load_families(&[Family::LitterRobot4, Family::LitterRobot5]).await?;
+    for robot in &account.robots {
+        println!("{}: {}", robot.name(), robot.status_text());
+    }
+    Ok(())
+}
 ```
 
-adding `--extra camera` (`uv sync --extra camera`) for live camera video.
+| Python entry point | Rust equivalent |
+| --- | --- |
+| `Account.connect(..., load_robots=True)` | `Account::login(...).await?`, then `account.load_robots().await?` |
+| Saved token dictionary and update callback | Deserialize `Tokens`, call `Account::from_tokens`, and observe changes with `session.subscribe_tokens()` |
+| `account.get_robots(LitterRobot4)` | `account.get_robots(Family::LitterRobot4)` |
+| Robot properties | `robot.status()` for normalized telemetry, `robot.data` for the cloud snapshot |
+| `robot.start_cleaning()` | `robot.start_cleaning(&account.session).await?` |
+| `robot.get_activity_history(...)` | `robot.get_activity_history(&account.session, limit).await?` |
+| `account.load_pets()` | `account.load_pets().await?`, then read `account.pets` |
+| `subscribe_for_updates=True` | `account.subscribe()`, receive events and apply them to the account |
+| `account.disconnect()` | Drop the account and its session handles. Drop the subscription or await `subscription.close()` to stop its workers. |
 
-## Usage
+Discovery queries the selected families concurrently. A family whose service fails retains its previously loaded devices. Inspect `account.discovery_errors` for partial failures. Session clones share the authenticated HTTP client and token refresh lock. Commands, history and model-specific settings are also available through `Robot::execute`. Use `cargo doc --open` to browse the public API.
 
-```python
-import asyncio
+To follow state changes after discovery, keep the subscription alive while receiving events.
 
-from pylitterbot import Account
-
-# Set email and password for initial authentication.
-username = "Your username"
-password = "Your password"
-
-
-async def main():
-    # Create an account.
-    account = Account()
-
-    try:
-        # Connect to the API and load robots.
-        await account.connect(username=username, password=password, load_robots=True)
-
-        # Print robots associated with account.
-        print("Robots:")
-        for robot in account.robots:
-            print(robot)
-    finally:
-        # Disconnect from the API.
-        await account.disconnect()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+```rust
+async fn monitor(mut account: litterbot::Account) -> litterbot::Result<()> {
+    let mut updates = account.subscribe();
+    while let Some(event) = updates.recv().await {
+        match event {
+            Ok(update) => {
+                if let Some(robot) = account.apply_update(update)? {
+                    println!("{}: {}", robot.name(), robot.status());
+                }
+            }
+            Err(error) => eprintln!("Update interrupted: {error}"),
+        }
+    }
+    Ok(())
+}
 ```
 
-which will output something like:
+Each subscription uses a shared WebSocket per LR3, LR4 or feeder family and polls each LR5 every 30 seconds. Workers reconnect after a dropped connection. A subscription follows the devices present when it was created.
 
-```
-Name: Litter-Robot Name, Serial: LR3C012345, id: a0123b4567cd8e
-```
+## MCP server
 
-If you only want to discover specific robot families, pass the classes you want
-to query when you create the account or when you load robots:
-
-```python
-from pylitterbot import Account, LitterRobot4, LitterRobot5
-
-...
-
-account = Account(robot_types=[LitterRobot4, LitterRobot5])
-
-await account.connect(
-    username=username,
-    password=password,
-    load_robots=True,
-)
-```
-
-To start a clean cycle
-
-```python
-await robot.start_cleaning()
-```
-
-If no exception occurred, your Litter-Robot should now perform a clean cycle.
-
-Currently the following methods are available in the Robot class:
-
-- refresh()
-- start_cleaning()
-- reset_settings()
-- set_panel_lockout()
-- set_night_light()
-- set_power_status()
-- set_sleep_mode()
-- set_wait_time()
-- set_name()
-- get_activity_history()
-- get_insight()
-
-### Litter-Robot 5 Pro camera
-
-Litter-Robot 5 Pro robots expose their camera through the `LitterRobot5` class
-(`robot.has_camera` is `True`):
-
-```python
-from pylitterbot import LitterRobot5
-
-for robot in account.get_robots(LitterRobot5):
-    if not robot.has_camera:
-        continue
-
-    print(await robot.get_camera_status())  # e.g. "ONLINE"
-    print(await robot.get_camera_view())  # "front", "globe" or None if unknown
-    if not await robot.set_camera_view("globe"):
-        print("Could not switch the camera view")
-
-    # Recorded clips
-    for clip in await robot.get_camera_videos(limit=5):
-        print(clip.id, clip.event_type, clip.created_at)
-```
-
-Clip listings depend on the timezone sent with the request.
-`get_camera_videos()` uses the robot's timezone by default; pass `timezone=`
-to override it. Listing all clips can take many requests, so avoid calling it
-on a polling interval.
-
-Live video uses WebRTC. With the `camera` extra installed, `CameraStream`
-receives the video and audio frames in Python:
-
-```python
-robot = next((r for r in account.get_robots(LitterRobot5) if r.has_camera), None)
-
-if robot is None:
-    print("No Litter-Robot 5 Pro camera on this account")
-else:
-    async with robot.create_camera_stream() as stream:
-        stream.on_video_frame(lambda frame: print(frame.width, frame.height))
-        if await stream.wait_for_connection():
-            await asyncio.sleep(10)
-```
-
-To show the stream in a browser instead (for example, Home Assistant's camera
-platform), use `CameraSignalingRelay` from `pylitterbot.camera` to pass the
-browser's WebRTC offer and ICE candidates to the camera. Its `start()`
-returns once the camera has answered (usually within a few seconds), so keep
-accepting the browser's ICE candidates while it runs.
-
-Camera sessions are short-lived. If the camera does not answer an offer
-within 10 seconds, the offer is retried once on a fresh session before a
-`CameraStreamException` is raised.
-
-## MCP Server
-
-pylitterbot includes an optional [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that lets AI assistants like Claude monitor and control your robots through natural language.
-
-### Installation
-
-```bash
-pip install pylitterbot[mcp]
-```
-
-### Running
-
-```bash
-pylitterbot-mcp
-```
-
-or
-
-```bash
-python -m pylitterbot.mcp
-```
-
-### Claude Desktop configuration
-
-Add this to your Claude Desktop config (`claude_desktop_config.json`):
+Build the server once, then point your MCP host at the absolute path to the executable. The command name and credential variables match the Python service.
 
 ```json
 {
   "mcpServers": {
     "litter-robot": {
-      "command": "python",
-      "args": ["-m", "pylitterbot.mcp"],
+      "command": "/absolute/path/to/litterbot/target/release/pylitterbot-mcp",
       "env": {
-        "LITTER_ROBOT_USERNAME": "your@email.com",
-        "LITTER_ROBOT_PASSWORD": "your_password"
+        "LITTER_ROBOT_USERNAME": "your@email.example",
+        "LITTER_ROBOT_PASSWORD": "your-password"
       }
     }
   }
 }
 ```
 
-> **Note:** The configuration above stores credentials in plaintext. Ensure
-> appropriate file permissions on your config file (owner-only read/write) and
-> avoid committing it to version control.
+The server authenticates when a tool first needs an account. Initialization, ping, and tool discovery work offline. Use `tools/list` to retrieve the 37 tool names and their input schemas, including status, settings, pet visits, activity history, fleet cleaning and household reports.
 
-### Available tools
+## LR5 Pro camera
 
-**Status and info:** `get_robots`, `get_robot_status`, `get_activity_history`, `get_insight`, `get_pets`
+Use `robot.camera_client(&account.session)?` to access camera settings, front/globe view, recorded clips, playback and browser WebRTC signaling. Clip pagination defaults to the robot’s timezone when the client comes from its robot.
 
-**Commands:** `start_cleaning`, `reset_robot`, `give_snack`, `set_power_status`
+```rust
+async fn clips(robot: &litterbot::Robot, session: &litterbot::Session) -> litterbot::Result<()> {
+    if robot.has_camera() {
+        let camera = robot.camera_client(session)?;
+        for clip in camera.get_videos(None, Some(5), robot.timezone(), 50).await? {
+            println!("{}", clip.id);
+        }
+    }
+    Ok(())
+}
+```
 
-**Settings:** `set_name`, `set_night_light`, `set_night_light_brightness`, `set_night_light_mode`, `set_panel_lockout`, `set_wait_time`, `set_sleep_mode`
+Enable the `camera` feature for native WebRTC media reception. It builds the bundled OpenH264 codec with a C/C++ compiler. Run the camera-enabled suite with `cargo test --locked --all-features`.
 
-**Compound operations** that combine multiple API calls:
+For native streaming, start a `camera::CameraStream` with the camera client and read negotiated tracks using `next_track()`. `camera::DecodedTrack` exposes H.264 video as RGB pixels and Opus or G.711 audio as PCM samples. The `CameraStream` API documentation includes a complete example.
 
-| Tool | Description |
-|------|-------------|
-| `fleet_overview` | Prioritized status across all robots with alerts |
-| `clean_all_ready` | Start cleaning on all robots in READY state |
-| `sync_settings` | Copy one robot's settings to all others of the same model |
-| `pet_usage_report` | Activity data across all robots with pet info |
-| `maintenance_forecast` | Estimate when each robot needs emptying |
-| `household_digest` | Time-bounded summary of all activity |
-| `troubleshooting_report` | Diagnostic bundle for a robot with errors |
-| `robot_comparison` | Compare settings and metrics across robots |
+## Verification and attribution
 
-## Contributing
-
-Thank you for your interest in contributing! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started.
-
----
-
-## ❤️ Support Me
-
-I maintain this python project in my spare time. If you find it useful, consider supporting development:
-
-- 💜 [Sponsor me on GitHub](https://github.com/sponsors/natekspencer)
-- ☕ [Buy me a coffee / beer](https://ko-fi.com/natekspencer)
-- 💸 [PayPal (direct support)](https://www.paypal.com/paypalme/natekspencer)
-- ⭐ [Star this project](https://github.com/natekspencer/pylitterbot)
-- 📦 If you’d like to support in other ways, such as donating hardware for testing, feel free to [reach out to me](https://github.com/natekspencer)
-
-If you don't already own a Litter-Robot, please consider using [my referral link](https://share.litter-robot.com/x/xQ4Wnm) to purchase your own robot and save $50!
-
-## 📈 Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=natekspencer/pylitterbot)](https://www.star-history.com/#natekspencer/pylitterbot)
+The test suite includes six Python-derived device snapshots, 60 LR4 and LR5 status cases, simulated cloud requests and WebSocket updates, a local WebRTC peer, and a subprocess test of the MCP server. It can run without Whisker credentials. The source and test fixtures derived from pylitterbot retain the upstream [MIT license](LICENSE).

@@ -1,0 +1,943 @@
+[
+  {
+    "family": "LitterRobot3",
+    "input": {
+      "powerStatus": "AC",
+      "lastSeen": "2021-02-01T00:30:00.000000",
+      "cleanCycleWaitTimeMinutes": "7",
+      "unitStatus": "RDY",
+      "litterRobotNickname": "Test",
+      "cycleCount": "15",
+      "panelLockActive": "0",
+      "cyclesAfterDrawerFull": "0",
+      "litterRobotSerial": "LR3C012345",
+      "cycleCapacity": "30",
+      "litterRobotId": "a0123b4567cd8e",
+      "nightLightActive": "1",
+      "isDFITriggered": "0",
+      "sleepModeActive": "102:00:00",
+      "sleepModeTime": 1612132200,
+      "deviceType": "udp",
+      "isOnboarded": true,
+      "setupDate": "2021-01-01T00:00:00.000000"
+    },
+    "expected": {
+      "name": "Test",
+      "id": "a0123b4567cd8e",
+      "model": "Litter-Robot 3",
+      "serial": "LR3C012345",
+      "is_online": true,
+      "power_status": "AC",
+      "status": "Ready",
+      "waste_drawer_level": 50.0,
+      "cycle_count": 15,
+      "cycle_capacity": 30,
+      "clean_cycle_wait_time_minutes": 7,
+      "firmware": null,
+      "sleep_mode_enabled": true,
+      "sleep_schedule": [
+        {
+          "day": "SUNDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "MONDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "TUESDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "WEDNESDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "THURSDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "FRIDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "SATURDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        }
+      ]
+    }
+  },
+  {
+    "family": "LitterRobot3",
+    "input": {
+      "powerStatus": "AC",
+      "lastSeen": "2021-02-01T00:30:00.000000",
+      "cleanCycleWaitTimeMinutes": "7",
+      "unitStatus": "DF1",
+      "litterRobotNickname": "Full Test",
+      "cycleCount": "28",
+      "panelLockActive": "0",
+      "cyclesAfterDrawerFull": "0",
+      "litterRobotSerial": "LR3C987654",
+      "cycleCapacity": "30",
+      "litterRobotId": "a9876b5432cd1e",
+      "nightLightActive": "1",
+      "isDFITriggered": "1",
+      "sleepModeActive": "102:00:00",
+      "sleepModeTime": 1612132200,
+      "deviceType": "udp",
+      "isOnboarded": true,
+      "setupDate": "2021-01-01T00:00:00.000000"
+    },
+    "expected": {
+      "name": "Full Test",
+      "id": "a9876b5432cd1e",
+      "model": "Litter-Robot 3",
+      "serial": "LR3C987654",
+      "is_online": true,
+      "power_status": "AC",
+      "status": "Drawer Almost Full - 2 Cycles Left",
+      "waste_drawer_level": 93.3,
+      "cycle_count": 28,
+      "cycle_capacity": 30,
+      "clean_cycle_wait_time_minutes": 7,
+      "firmware": null,
+      "sleep_mode_enabled": true,
+      "sleep_schedule": [
+        {
+          "day": "SUNDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "MONDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "TUESDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "WEDNESDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "THURSDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "FRIDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        },
+        {
+          "day": "SATURDAY",
+          "is_enabled": true,
+          "sleep_time": "22:30:00",
+          "wake_time": "06:30:00"
+        }
+      ]
+    }
+  },
+  {
+    "family": "LitterRobot4",
+    "input": {
+      "unitId": "LR4ID",
+      "name": "Litter-Robot 4",
+      "serial": "LR4C000001",
+      "userId": "000001",
+      "espFirmware": "1.1.50",
+      "picFirmwareVersion": "10512.2560.2.51",
+      "laserBoardFirmwareVersion": "255.0.255.255",
+      "isFirmwareUpdateTriggered": false,
+      "firmwareUpdateStatus": "SUCCEEDED",
+      "unitPowerType": "AC",
+      "catWeight": 7.93,
+      "displayCode": "DC_MODE_IDLE",
+      "unitTimezone": "America/Denver",
+      "cleanCycleWaitTime": 7,
+      "isKeypadLockout": false,
+      "nightLightMode": "AUTO",
+      "nightLightBrightness": 100,
+      "isPanelSleepMode": false,
+      "panelSleepTime": 0,
+      "panelWakeTime": 0,
+      "weekdaySleepModeEnabled": {
+        "Sunday": {
+          "sleepTime": 0,
+          "wakeTime": 510,
+          "isEnabled": true
+        },
+        "Monday": {
+          "sleepTime": 1410,
+          "wakeTime": 450,
+          "isEnabled": true
+        },
+        "Tuesday": {
+          "sleepTime": 1410,
+          "wakeTime": 450,
+          "isEnabled": true
+        },
+        "Wednesday": {
+          "sleepTime": 1410,
+          "wakeTime": 450,
+          "isEnabled": true
+        },
+        "Thursday": {
+          "sleepTime": 1410,
+          "wakeTime": 450,
+          "isEnabled": true
+        },
+        "Friday": {
+          "sleepTime": 1410,
+          "wakeTime": 450,
+          "isEnabled": true
+        },
+        "Saturday": {
+          "sleepTime": 1380,
+          "wakeTime": 510,
+          "isEnabled": false
+        }
+      },
+      "unitPowerStatus": "ON",
+      "sleepStatus": "WAKE",
+      "robotStatus": "ROBOT_IDLE",
+      "globeMotorFaultStatus": "FAULT_CLEAR",
+      "pinchStatus": "CLEAR",
+      "catDetect": "CAT_DETECT_SCALE_CLEAR",
+      "isBonnetRemoved": false,
+      "isNightLightLEDOn": true,
+      "odometerPowerCycles": 9,
+      "odometerCleanCycles": 93,
+      "panelBrightnessHigh": 100,
+      "panelBrightnessLow": 90,
+      "odometerEmptyCycles": 0,
+      "odometerFilterCycles": 0,
+      "isDFIResetPending": false,
+      "DFINumberOfCycles": 58,
+      "DFILevelPercent": 91,
+      "isDFIFull": false,
+      "DFIFullCounter": 0,
+      "DFITriggerCount": 33,
+      "litterLevel": 475,
+      "DFILevelMM": 115,
+      "isCatDetectPending": false,
+      "globeMotorRetractFaultStatus": "FAULT_CLEAR",
+      "robotCycleStatus": "CYCLE_IDLE",
+      "robotCycleState": "CYCLE_STATE_WAIT_ON",
+      "weightSensor": 0.9,
+      "isOnline": true,
+      "isOnboarded": true,
+      "lastSeen": "2022-07-20T00:13:00.000000Z",
+      "setupDateTime": "2022-07-16T21:40:00.000000Z",
+      "wifiModeStatus": "ROUTER_CONNECTED",
+      "isUSBPowerOn": true,
+      "USBFaultStatus": "CLEAR",
+      "isDFIPartialFull": false,
+      "isLaserDirty": false,
+      "surfaceType": "TILE",
+      "hopperStatus": null,
+      "scoopsSavedCount": 3769,
+      "isHopperRemoved": null,
+      "optimalLitterLevel": 450,
+      "litterLevelPercentage": 0.4,
+      "litterLevelState": "OPTIMAL"
+    },
+    "expected": {
+      "name": "Litter-Robot 4",
+      "id": "LR4ID",
+      "model": "Litter-Robot 4",
+      "serial": "LR4C000001",
+      "is_online": true,
+      "power_status": "AC",
+      "status": "Ready",
+      "waste_drawer_level": 91,
+      "cycle_count": 93,
+      "cycle_capacity": 58,
+      "is_sleeping": false,
+      "clean_cycle_wait_time_minutes": 7,
+      "firmware": "ESP: 1.1.50 / PIC: 10512.2560.2.51 / TOF: 255.0.255.255",
+      "sleep_mode_enabled": true,
+      "sleep_schedule": [
+        {
+          "day": "SUNDAY",
+          "is_enabled": true,
+          "sleep_time": "00:00:00",
+          "wake_time": "08:30:00"
+        },
+        {
+          "day": "MONDAY",
+          "is_enabled": true,
+          "sleep_time": "23:30:00",
+          "wake_time": "07:30:00"
+        },
+        {
+          "day": "TUESDAY",
+          "is_enabled": true,
+          "sleep_time": "23:30:00",
+          "wake_time": "07:30:00"
+        },
+        {
+          "day": "WEDNESDAY",
+          "is_enabled": true,
+          "sleep_time": "23:30:00",
+          "wake_time": "07:30:00"
+        },
+        {
+          "day": "THURSDAY",
+          "is_enabled": true,
+          "sleep_time": "23:30:00",
+          "wake_time": "07:30:00"
+        },
+        {
+          "day": "FRIDAY",
+          "is_enabled": true,
+          "sleep_time": "23:30:00",
+          "wake_time": "07:30:00"
+        },
+        {
+          "day": "SATURDAY",
+          "is_enabled": false,
+          "sleep_time": "23:00:00",
+          "wake_time": "08:30:00"
+        }
+      ],
+      "litter_level": 40.0,
+      "night_light_mode": "AUTO",
+      "pet_weight": 7.93,
+      "panel_brightness": "HIGH",
+      "night_light_brightness": 100,
+      "globe_motor_fault_status": "FAULT_CLEAR",
+      "hopper_status": null,
+      "litter_level_state": "OPTIMAL"
+    }
+  },
+  {
+    "family": "LitterRobot5",
+    "input": {
+      "serial": "LR5-00-00-00-0000-000001",
+      "userId": "000001",
+      "type": "LR5",
+      "name": "Robo-shitter",
+      "isOnboarded": true,
+      "timezone": "America/Denver",
+      "language": "en",
+      "updatedAt": "2025-11-26T23:36:36.848000Z",
+      "state": {
+        "serial": "LR5-00-00-00-0000-000001",
+        "userId": "000001",
+        "powerStatus": "On",
+        "isOnline": true,
+        "state": "StRobotIdle",
+        "type": "LR5",
+        "isSleeping": false,
+        "isNightLightOn": true,
+        "espFirmwareVersion": "v2.5.6",
+        "stmFirmwareVersion": "v5.7.4 2904_106",
+        "wifiRssi": 58,
+        "dfiLevelPercent": 16,
+        "isOnlineUpdatedAt": "2025-12-11T04:26:39Z",
+        "setupDateTime": "2025-11-28T20:01:58.649000Z",
+        "firstSetupDateTime": null,
+        "lastSeen": "2025-12-11T04:26:39Z",
+        "weightSensor": 1104.0,
+        "globeLitterLevel": 431,
+        "optimalLitterLevel": 434,
+        "lastResetOdometerCleanCycles": 1,
+        "hopperStatus": "Disabled",
+        "hopperFault": null,
+        "isHopperInstalled": false,
+        "dfiFullCounter": 0,
+        "odometerCleanCycles": 81,
+        "isLaserDirty": false,
+        "cycleState": "StProcess",
+        "cycleType": "StCycleIdle",
+        "catDetect": "WeightClear",
+        "isBonnetRemoved": false,
+        "isDrawerRemoved": false,
+        "isDrawerFull": false,
+        "extendedScaleActivity": false,
+        "globeMotorFaultStatus": "MtrFaultClear",
+        "globeMotorRetractFaultStatus": "MtrFaultClear",
+        "pinchStatus": "Clear",
+        "isUsbFaultDetected": false,
+        "isGasSensorFaultDetected": false,
+        "isKeypadLockout": false,
+        "odometerEmptyCycles": 0,
+        "odometerFilterCycles": 3,
+        "odometerPowerCycles": 14,
+        "espUpdateStatus": "UpdateSuccessful",
+        "stmUpdateStatus": "UpdateSuccessful",
+        "displayCode": "DcModeIdle",
+        "status": "Ready",
+        "statusIndicator": {
+          "title": "Ready",
+          "type": "READY"
+        },
+        "firmwareVersions": {
+          "mcuVersion": {
+            "title": "Robot Firmware",
+            "value": "v5.7.4 2904_106"
+          },
+          "cameraVersion": null,
+          "wifiVersion": {
+            "title": "IoT Firmware",
+            "value": "v2.5.6"
+          },
+          "edgeVersion": null,
+          "aiVersion": null
+        },
+        "scoopsSaved": 80,
+        "litterLevelPercent": 100.0,
+        "globeLitterLevelIndicator": "Optimal",
+        "privacyMode": "Normal",
+        "isFirmwareUpdating": false
+      },
+      "nextFilterReplacementDate": "2025-12-28T20:01:58.649000Z",
+      "panelSettings": {
+        "brightness": 70,
+        "displayIntensity": "Low",
+        "sleepTime": 0,
+        "wakeTime": 0,
+        "isKeypadLocked": false
+      },
+      "nightLightSettings": {
+        "mode": "Auto",
+        "brightness": 70,
+        "color": "#665F5F"
+      },
+      "litterRobotSettings": {
+        "isSmartWeightEnabled": false,
+        "optimalLitterLevel": 434,
+        "cycleDelay": 7
+      },
+      "sleepSchedules": [
+        {
+          "dayOfWeek": 0,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 1,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 2,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 3,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 4,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 5,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 6,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        }
+      ],
+      "soundSettings": {
+        "volume": 50,
+        "cameraAudioEnabled": false
+      }
+    },
+    "expected": {
+      "name": "Robo-shitter",
+      "id": "LR5-00-00-00-0000-000001",
+      "model": "Litter-Robot 5",
+      "serial": "LR5-00-00-00-0000-000001",
+      "is_online": true,
+      "power_status": "On",
+      "status": "Ready",
+      "waste_drawer_level": 16,
+      "cycle_count": 81,
+      "cycle_capacity": 30,
+      "is_sleeping": false,
+      "clean_cycle_wait_time_minutes": 7,
+      "firmware": "ESP: v2.5.6 / MCU: v5.7.4 2904_106",
+      "sleep_mode_enabled": false,
+      "sleep_schedule": [
+        {
+          "day": "SUNDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "MONDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "TUESDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "WEDNESDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "THURSDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "FRIDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "SATURDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        }
+      ],
+      "litter_level": 100.0,
+      "night_light_mode": "AUTO",
+      "pet_weight": 11.04,
+      "panel_brightness": "LOW",
+      "is_pro": false,
+      "privacy_mode": "Normal",
+      "sound_volume": 50,
+      "camera_audio_enabled": false,
+      "wifi_rssi": 58,
+      "is_laser_dirty": false,
+      "is_gas_sensor_fault_detected": false,
+      "night_light_color": "#665F5F",
+      "next_filter_replacement_date": "2025-12-28T20:01:58.649000+00:00",
+      "odometer_empty_cycles": 0,
+      "odometer_filter_cycles": 3,
+      "odometer_power_cycles": 14
+    }
+  },
+  {
+    "family": "LitterRobot5",
+    "input": {
+      "serial": "LR5-00-00-00-0000-000002",
+      "userId": "000001",
+      "type": "LR5_PRO",
+      "name": "Litter-Robot 5 Pro",
+      "isOnboarded": true,
+      "timezone": "America/Denver",
+      "language": "en",
+      "updatedAt": "2025-11-26T23:36:36.848000Z",
+      "state": {
+        "serial": "LR5-00-00-00-0000-000002",
+        "userId": "000001",
+        "powerStatus": "On",
+        "isOnline": true,
+        "state": "StRobotIdle",
+        "type": "LR5_PRO",
+        "isSleeping": false,
+        "isNightLightOn": true,
+        "espFirmwareVersion": "v2.5.6",
+        "stmFirmwareVersion": "v5.7.4 2904_106",
+        "wifiRssi": 58,
+        "dfiLevelPercent": 16,
+        "isOnlineUpdatedAt": "2025-12-11T04:26:39Z",
+        "setupDateTime": "2025-11-28T20:01:58.649000Z",
+        "firstSetupDateTime": null,
+        "lastSeen": "2025-12-11T04:26:39Z",
+        "weightSensor": 1104.0,
+        "globeLitterLevel": 431,
+        "optimalLitterLevel": 434,
+        "lastResetOdometerCleanCycles": 1,
+        "hopperStatus": "Disabled",
+        "hopperFault": null,
+        "isHopperInstalled": false,
+        "dfiFullCounter": 0,
+        "odometerCleanCycles": 81,
+        "isLaserDirty": false,
+        "cycleState": "StProcess",
+        "cycleType": "StCycleIdle",
+        "catDetect": "WeightClear",
+        "isBonnetRemoved": false,
+        "isDrawerRemoved": false,
+        "isDrawerFull": false,
+        "extendedScaleActivity": false,
+        "globeMotorFaultStatus": "MtrFaultClear",
+        "globeMotorRetractFaultStatus": "MtrFaultClear",
+        "pinchStatus": "Clear",
+        "isUsbFaultDetected": false,
+        "isGasSensorFaultDetected": false,
+        "isKeypadLockout": false,
+        "odometerEmptyCycles": 0,
+        "odometerFilterCycles": 3,
+        "odometerPowerCycles": 14,
+        "espUpdateStatus": "UpdateSuccessful",
+        "stmUpdateStatus": "UpdateSuccessful",
+        "displayCode": "DcModeIdle",
+        "status": "Ready",
+        "statusIndicator": {
+          "title": "Ready",
+          "type": "READY"
+        },
+        "firmwareVersions": {
+          "mcuVersion": {
+            "title": "Robot Firmware",
+            "value": "v5.7.5 2904_0106"
+          },
+          "cameraVersion": {
+            "title": "Camera Firmware",
+            "value": "1.2.2-1233"
+          },
+          "wifiVersion": null,
+          "edgeVersion": {
+            "title": "Edge Firmware",
+            "value": "1.5.22"
+          },
+          "aiVersion": {
+            "title": "AI Firmware",
+            "value": "0.0.41"
+          }
+        },
+        "scoopsSaved": 80,
+        "litterLevelPercent": 100.0,
+        "globeLitterLevelIndicator": "Optimal",
+        "privacyMode": "Normal",
+        "isFirmwareUpdating": false
+      },
+      "nextFilterReplacementDate": "2025-12-28T20:01:58.649000Z",
+      "panelSettings": {
+        "brightness": 70,
+        "displayIntensity": "Low",
+        "sleepTime": 0,
+        "wakeTime": 0,
+        "isKeypadLocked": false
+      },
+      "nightLightSettings": {
+        "mode": "Auto",
+        "brightness": 70,
+        "color": "#665F5F"
+      },
+      "litterRobotSettings": {
+        "isSmartWeightEnabled": false,
+        "optimalLitterLevel": 434,
+        "cycleDelay": 7
+      },
+      "sleepSchedules": [
+        {
+          "dayOfWeek": 0,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 1,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 2,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 3,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 4,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 5,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        },
+        {
+          "dayOfWeek": 6,
+          "isEnabled": false,
+          "sleepTime": 0,
+          "wakeTime": 0
+        }
+      ],
+      "soundSettings": {
+        "volume": 50,
+        "cameraAudioEnabled": false
+      },
+      "cameraMetadata": {
+        "deviceId": "68f5f44bba1544a7cc8697c2",
+        "serialNumber": "E0510076020EBFV",
+        "spaceId": "69261e737e1f43011f75b804"
+      }
+    },
+    "expected": {
+      "name": "Litter-Robot 5 Pro",
+      "id": "LR5-00-00-00-0000-000002",
+      "model": "Litter-Robot 5 Pro",
+      "serial": "LR5-00-00-00-0000-000002",
+      "is_online": true,
+      "power_status": "On",
+      "status": "Ready",
+      "waste_drawer_level": 16,
+      "cycle_count": 81,
+      "cycle_capacity": 30,
+      "is_sleeping": false,
+      "clean_cycle_wait_time_minutes": 7,
+      "firmware": "ESP: v2.5.6 / MCU: v5.7.5 2904_0106 / CAM: 1.2.2-1233 / EDGE: 1.5.22 / AI: 0.0.41",
+      "sleep_mode_enabled": false,
+      "sleep_schedule": [
+        {
+          "day": "SUNDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "MONDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "TUESDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "WEDNESDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "THURSDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "FRIDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        },
+        {
+          "day": "SATURDAY",
+          "is_enabled": false,
+          "sleep_time": "00:00:00",
+          "wake_time": "00:00:00"
+        }
+      ],
+      "litter_level": 100.0,
+      "night_light_mode": "AUTO",
+      "pet_weight": 11.04,
+      "panel_brightness": "LOW",
+      "is_pro": true,
+      "privacy_mode": "Normal",
+      "sound_volume": 50,
+      "camera_audio_enabled": false,
+      "wifi_rssi": 58,
+      "is_laser_dirty": false,
+      "is_gas_sensor_fault_detected": false,
+      "night_light_color": "#665F5F",
+      "next_filter_replacement_date": "2025-12-28T20:01:58.649000+00:00",
+      "odometer_empty_cycles": 0,
+      "odometer_filter_cycles": 3,
+      "odometer_power_cycles": 14
+    }
+  },
+  {
+    "family": "FeederRobot",
+    "input": {
+      "id": 1,
+      "name": "Feeder-Robot",
+      "serial": "RF1C000001",
+      "timezone": "America/Denver",
+      "isEighthCupEnabled": false,
+      "created_at": "2021-12-15T06:45:00.000000+00:00",
+      "household_id": 1,
+      "state": {
+        "id": 1,
+        "info": {
+          "level": 2,
+          "power": true,
+          "online": true,
+          "acPower": true,
+          "dcPower": false,
+          "gravity": false,
+          "chuteFull": false,
+          "fwVersion": "1.0.0",
+          "onBoarded": true,
+          "unitMeals": 0,
+          "motorJammed": false,
+          "chuteFullExt": false,
+          "panelLockout": false,
+          "unitPortions": 0,
+          "autoNightMode": true,
+          "mealInsertSize": 1
+        },
+        "updated_at": "2022-09-08T15:07:00.000000+00:00",
+        "active_schedule": {
+          "id": "1",
+          "name": "Feeding",
+          "meals": [
+            {
+              "id": "1",
+              "days": [
+                "Mon",
+                "Tue",
+                "Wed",
+                "Thu",
+                "Fri",
+                "Sat",
+                "Sun"
+              ],
+              "hour": 6,
+              "name": "Breakfast",
+              "skip": null,
+              "minute": 30,
+              "paused": false,
+              "portions": 3,
+              "mealNumber": 1,
+              "scheduleId": null
+            },
+            {
+              "id": "2",
+              "days": [
+                "Mon",
+                "Tue",
+                "Wed",
+                "Thu",
+                "Fri",
+                "Sat",
+                "Sun"
+              ],
+              "hour": 12,
+              "name": "Lunch",
+              "skip": "2022-07-21T00:00:00.000",
+              "minute": 0,
+              "paused": false,
+              "portions": 3,
+              "mealNumber": 2,
+              "scheduleId": null
+            },
+            {
+              "id": "3",
+              "days": [
+                "Mon",
+                "Tue",
+                "Wed",
+                "Thu",
+                "Fri",
+                "Sat",
+                "Sun"
+              ],
+              "hour": 17,
+              "name": "Dinner",
+              "skip": "0000-01-01T00:00:00.000",
+              "minute": 30,
+              "paused": true,
+              "portions": 3,
+              "mealNumber": 3,
+              "scheduleId": null
+            }
+          ],
+          "created_at": "2021-12-17T07:07:31.047747+00:00"
+        }
+      },
+      "feeding_snack": [
+        {
+          "timestamp": "2022-09-04T03:03:00.000000+00:00",
+          "amount": 0.125
+        },
+        {
+          "timestamp": "2022-08-30T16:34:00.000000+00:00",
+          "amount": 0.25
+        }
+      ],
+      "feeding_meal": [
+        {
+          "timestamp": "2022-09-08T18:00:00.000000+00:00",
+          "amount": 0.125,
+          "meal_name": "Lunch",
+          "meal_number": 2,
+          "meal_total_portions": 2
+        },
+        {
+          "timestamp": "2022-09-08T12:00:00.000000+00:00",
+          "amount": 0.125,
+          "meal_name": "Breakfast",
+          "meal_number": 1,
+          "meal_total_portions": 1
+        }
+      ]
+    },
+    "expected": {
+      "name": "Feeder-Robot",
+      "id": "1",
+      "model": "Feeder-Robot",
+      "serial": "RF1C000001",
+      "is_online": true,
+      "power_status": "AC",
+      "food_level": 10,
+      "meal_insert_size": 0.125,
+      "last_feeding": {
+        "timestamp": "2022-09-08T18:00:00+00:00",
+        "amount": 0.25,
+        "name": "Lunch"
+      },
+      "gravity_mode_enabled": false
+    }
+  }
+]
