@@ -1,12 +1,16 @@
-# Litterbot for Rust
+# litterbot-rs
 
-An asynchronous Rust client and stdio MCP server for the Whisker cloud API. This port follows [pylitterbot at d5bdcf9](https://github.com/natekspencer/pylitterbot/tree/d5bdcf9bb1566901e7c671b19e808c5e27325736). It supports Litter-Robot 3 Connect, Litter-Robot 4, Litter-Robot 5 and 5 Pro, and Feeder-Robot. Whisker’s API is unofficial and can change independently of the client.
+**litterbot-rs** is a Rust port of [pylitterbot](https://github.com/natekspencer/pylitterbot/tree/d5bdcf9bb1566901e7c671b19e808c5e27325736) for Whisker connected devices. It provides the async `litterbot` crate and a standalone `pylitterbot-mcp` server. Both run without Python.
+
+Supported devices include Litter-Robot 3 Connect, Litter-Robot 4, Litter-Robot 5 and 5 Pro, and Feeder-Robot. The client uses Whisker’s unofficial cloud API.
 
 ## Build and run
 
-Install a stable Rust toolchain with Cargo. From this directory, build the server and run its tests.
+Install a stable Rust toolchain with Cargo, then clone the fork and build the server.
 
 ```sh
+git clone https://github.com/palpen/litterbot-rs.git
+cd litterbot-rs
 cargo build --locked --release --bin pylitterbot-mcp
 cargo test --locked
 ```
@@ -19,11 +23,11 @@ cargo run --locked --example list
 
 ## Use the library
 
-Add the crate as a path dependency in your Rust application.
+Add the crate to your application’s `Cargo.toml`.
 
 ```toml
 [dependencies]
-litterbot = { path = "../litterbot" }
+litterbot = { git = "https://github.com/palpen/litterbot-rs.git" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -43,6 +47,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Migrating from pylitterbot
+
+For an existing MCP configuration, replace the Python command and its module arguments with the [compiled executable path](#mcp-server). Keep the same credential environment variables and tool names.
+
+For library users, the Rust client separates sign-in from discovery. Robot methods take a shared session, and subscriptions deliver updates through an async receiver.
 
 | Python entry point | Rust equivalent |
 | --- | --- |
@@ -87,7 +97,7 @@ Build the server once, then point your MCP host at the absolute path to the exec
 {
   "mcpServers": {
     "litter-robot": {
-      "command": "/absolute/path/to/litterbot/target/release/pylitterbot-mcp",
+      "command": "/absolute/path/to/litterbot-rs/target/release/pylitterbot-mcp",
       "env": {
         "LITTER_ROBOT_USERNAME": "your@email.example",
         "LITTER_ROBOT_PASSWORD": "your-password"
