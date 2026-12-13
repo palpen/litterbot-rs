@@ -63,6 +63,7 @@ impl Account {
     }
 
     pub async fn refresh_user(&mut self) -> Result<()> {
+        self.session.id_token().await?;
         let mut url = url::Url::parse(V2).expect("static endpoint");
         url.path_segments_mut()
             .unwrap()
@@ -74,15 +75,18 @@ impl Account {
         Ok(())
     }
 
+    /// A successful full list is authoritative, including deletion of the last pet.
+    /// Failed and malformed responses leave the previous list intact.
     pub async fn load_pets(&mut self) -> Result<()> {
-        let pets = Pet::fetch_for_user(&self.session, &self.session.user_id()?).await?;
-        for pet in pets {
-            if let Some(old) = self.pets.iter_mut().find(|p| p.id() == pet.id()) {
-                old.update(pet.data);
-            } else {
-                self.pets.push(pet);
-            }
-        }
+        self.session.id_token().await?;
+        self.pets = Pet::fetch_for_user(&self.session, &self.session.user_id()?).await?;
+        Ok(())
+    }
+
+    /// Query only the fields required by the MCP summaries and visit attribution.
+    pub async fn load_pet_summaries(&mut self) -> Result<()> {
+        self.session.id_token().await?;
+        self.pets = Pet::fetch_summaries(&self.session, &self.session.user_id()?).await?;
         Ok(())
     }
 
@@ -98,33 +102,77 @@ impl Account {
             .copied()
             .filter(|f| seen.insert(*f))
             .collect();
-        let results = join_all(families.iter().map(|f| robot::discover(&self.session, *f))).await;
+        let results = join_all(families.iter().copied().map(|family| {
+            let session = &self.session;
+            async move {
+                session.id_token().await?;
+                let rows = robot::discover(session, family).await?;
+                let mut robots = Vec::with_capacity(rows.len());
+                let mut serials = HashSet::new();
+                let mut ids = HashSet::new();
+                for row in rows {
+                    let field = if family == Family::LitterRobot3 {
+                        "litterRobotSerial"
+                    } else {
+                        "serial"
+                    };
+                    if row.get(field).is_some_and(Value::is_null) {
+                        // Deleted devices are represented by an explicit null serial.
+                        continue;
+                    }
+                    let robot = Robot::new(family, row)?;
+                    if robot.id().trim().is_empty()
+                        || !ids.insert(robot.id())
+                        || !serials.insert(robot.serial().to_owned())
+                    {
+                        return Err(Error::Protocol(
+                            "Incomplete or duplicate device record".into(),
+                        ));
+                    }
+                    robots.push(robot);
+                }
+                Ok(robots)
+            }
+        }))
+        .await;
         let mut next = Vec::new();
         self.discovery_errors.clear();
         for (family, result) in families.iter().copied().zip(results) {
             match result {
-                Ok(rows) => {
-                    for row in rows {
-                        // Upstream includes records for deleted devices with a null serial.
-                        let Ok(mut robot) = Robot::new(family, row) else {
-                            continue;
-                        };
-                        let id = robot.id();
-                        if id.is_empty() {
-                            continue;
-                        }
+                Ok(robots) => {
+                    for robot in robots {
                         if let Some(mut existing) = self
                             .robots
                             .iter()
                             .find(|r| {
-                                r.family == family && r.id() == id && r.serial() == robot.serial()
+                                r.family == family
+                                    && r.id() == robot.id()
+                                    && r.serial() == robot.serial()
                             })
                             .cloned()
                         {
+                            // Keep derived counters, never old telemetry omitted by a full inventory.
+                            let prior_audio = ["cameraAudioPending", "cameraAudioVerifiedAt"]
+                                .map(|key| (key, existing.data.get(key).cloned()));
+                            let same_camera = family == Family::LitterRobot5
+                                && robot.has_camera()
+                                && existing.data["cameraMetadata"]["deviceId"]
+                                    == robot.data["cameraMetadata"]["deviceId"];
+                            let had_readback = existing.data.get("cameraAudioEnabled").is_some();
+                            existing.data = json!({});
                             existing.update(robot.data)?;
-                            robot = existing;
+                            if same_camera && had_readback {
+                                existing.data["cameraAudioEnabled"] = Value::Null;
+                                for (key, value) in prior_audio {
+                                    if let Some(value) = value {
+                                        existing.data[key] = value;
+                                    }
+                                }
+                            }
+                            next.push(existing);
+                        } else {
+                            next.push(robot);
                         }
-                        next.push(robot);
                     }
                 }
                 Err(e) => {

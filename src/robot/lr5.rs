@@ -118,7 +118,11 @@ impl Robot {
                     self.set_camera_audio(s, bool_arg(args, "enabled")?).await?
                 ));
             }
-            "set_sleep_mode" => json!({"sleepSchedules":schedule::schedule_update(self,args)?}),
+            "set_sleep_mode" => {
+                self.write_sleep_schedule(s, schedule::schedule_update(self, args)?)
+                    .await?;
+                return Ok(json!(true));
+            }
             "get_activity_history" | "get_activities" => {
                 let mut path = url(LR5, &["robots", self.serial(), "activities"])?;
                 if op == "get_activity_history" || !args["limit"].is_null() {
@@ -169,20 +173,10 @@ impl Robot {
             }
             "get_firmware_details" => {
                 return Ok(
-                    json!({"latestFirmware":{"espFirmwareVersion":self.version5("wifiVersion","espFirmwareVersion"),"mcuFirmwareVersion":self.version5("mcuVersion","stmFirmwareVersion")}}),
+                    json!({"currentFirmware":{"espFirmwareVersion":self.version5("wifiVersion","espFirmwareVersion"),"mcuFirmwareVersion":self.version5("mcuVersion","stmFirmwareVersion")},"updateAvailable":null}),
                 );
             }
-            "get_latest_firmware" => {
-                let parts = [
-                    ("ESP", "wifiVersion", "espFirmwareVersion"),
-                    ("MCU", "mcuVersion", "stmFirmwareVersion"),
-                ]
-                .iter()
-                .filter_map(|(l, k, f)| Some(format!("{l}: {}", display(self.version5(k, f)?))))
-                .collect::<Vec<_>>();
-                return Ok(json!((!parts.is_empty()).then(|| parts.join(" / "))));
-            }
-            "has_firmware_update" => return Ok(json!(false)),
+            "get_latest_firmware" | "has_firmware_update" => return Err(self.unsupported(op)),
             _ => return Err(self.unsupported(op)),
         };
         s.request("PATCH", path.as_str(), Some(&payload), &[])

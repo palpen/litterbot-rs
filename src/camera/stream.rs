@@ -28,8 +28,8 @@ use webrtc::{
     track::track_remote::TrackRemote,
 };
 
-fn rtc_error(err: webrtc::Error) -> Error {
-    Error::Protocol(format!("Camera WebRTC: {err}"))
+fn rtc_error(_: webrtc::Error) -> Error {
+    Error::Protocol("Camera WebRTC negotiation or transport failed".into())
 }
 
 fn ice_servers(session: &CameraSession) -> Vec<RTCIceServer> {
@@ -67,16 +67,6 @@ fn ice_servers(session: &CameraSession) -> Vec<RTCIceServer> {
                 ..Default::default()
             });
         }
-    }
-    if !servers
-        .iter()
-        .flat_map(|s| &s.urls)
-        .any(|u| u.starts_with("stun:") || u.starts_with("stuns:"))
-    {
-        servers.push(RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".into()],
-            ..Default::default()
-        });
     }
     servers
 }
@@ -270,7 +260,21 @@ impl CameraStream {
     /// Returns an audio or video track. Use `track.kind()`, `track.codec()` and
     /// `track.read_rtp().await` to route or consume encoded media.
     pub async fn next_track(&mut self) -> Option<Arc<TrackRemote>> {
-        self.tracks.recv().await
+        // A failed peer may still own the channel sender through its callback.
+        loop {
+            if self.peer.is_none()
+                || matches!(
+                    *self.state.borrow_and_update(),
+                    RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+                )
+            {
+                return None;
+            }
+            tokio::select! {
+                result = self.tracks.recv() => return result,
+                state = self.state.changed() => if state.is_err() { return None; }
+            }
+        }
     }
 
     pub async fn stop(&mut self) -> Result<()> {
@@ -308,15 +312,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn maps_turn_aliases_and_prefers_camera_stun() {
+    fn maps_turn_aliases_without_external_stun_fallback() {
         let session = CameraSession::from_response(
-            json!({"turnCredentials":{"turnUrl":"turn:example.com:443?transport=tcp",
-            "stunUrl":"stun:example.com:3478","username":"u","password":"p"}}),
+            json!({"turnCredentials":{"turnUrl":"turn:coturn.watford-prod.ienso-dev.com:443?transport=tcp",
+            "stunUrl":"stun:coturn.watford-prod.ienso-dev.com:3478","username":"u","password":"p"}}),
         );
         let servers = ice_servers(&session);
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].credential, "p");
-        assert_eq!(servers[1].urls, ["stun:example.com:3478"]);
+        assert_eq!(
+            servers[1].urls,
+            ["stun:coturn.watford-prod.ienso-dev.com:3478"]
+        );
+        assert!(ice_servers(&CameraSession::from_response(json!({}))).is_empty());
     }
 
     // Both peers use loopback ICE candidates and no external STUN service.
@@ -342,9 +350,7 @@ mod tests {
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let session = CameraSession::from_response(
-            json!({"signalingURL":format!("ws://{}",listener.local_addr().unwrap()), "sessionToken":"local-test"}),
-        );
+        let session = CameraSession::local_test_session(listener.local_addr().unwrap());
         let (done_tx, mut done) = oneshot::channel::<()>();
         let device = tokio::spawn(async move {
             let mut ws = accept_async(listener.accept().await.unwrap().0)

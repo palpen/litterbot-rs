@@ -1,0 +1,42 @@
+name: Rust checks
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '31 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable fetch --locked
+      - run: cargo +stable test --locked --offline
+      - run: cargo +stable test --locked --offline --all-features
+      - run: cargo +stable clippy --locked --offline --all-targets --all-features -- -D warnings
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and install cargo-audit
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error --retry 3 -o audit.tgz 'https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz'
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum --check
+          tar -xzf audit.tgz --strip-components=1 cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Check the complete dependency graph against RustSec
+        run: python3 scripts/check_dependencies.py

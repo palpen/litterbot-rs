@@ -43,7 +43,7 @@ fn fmt_value(v: &Value) -> String {
 fn enum_name(v: &Value, names: &[&str]) -> Value {
     json!(names.iter().find(|n| n.eq_ignore_ascii_case(text(v))))
 }
-fn fault(v: &Value) -> String {
+pub(super) fn fault(v: &Value) -> String {
     let raw = text(v).trim();
     if raw.is_empty() {
         return "NONE".into();
@@ -96,7 +96,7 @@ impl Robot {
     pub fn is_online(&self) -> bool {
         match self.family {
             Family::LitterRobot3 => {
-                self.power_status() != "NC" && self.data["unitStatus"] != "OFFLINE"
+                matches!(self.power_status(), "AC" | "DC") && self.data["unitStatus"] != "OFFLINE"
             }
             Family::LitterRobot4 => flag(&self.data["isOnline"]),
             Family::LitterRobot5 => flag(&self.data["state"]["isOnline"]),
@@ -115,7 +115,7 @@ impl Robot {
         match self.family {
             Family::LitterRobot3 => self.data["powerStatus"].as_str().unwrap_or("NC"),
             Family::LitterRobot4 => self.data["unitPowerType"].as_str().unwrap_or("NC"),
-            Family::LitterRobot5 => self.data["state"]["powerStatus"].as_str().unwrap_or("On"),
+            Family::LitterRobot5 => self.data["state"]["powerStatus"].as_str().unwrap_or("NC"),
             Family::FeederRobot => {
                 let s = &self.data["state"]["info"];
                 if flag(&s["acPower"]) {
@@ -173,13 +173,18 @@ impl Robot {
         }
     }
     pub fn status_code(&self) -> Option<&str> {
-        let drawer = |code| {
-            if code == Some("RDY") && self.is_waste_drawer_full() {
-                Some("DFS")
-            } else {
-                code
+        let code = self.reported_code()?;
+        if code == "RDY" {
+            if self.is_waste_drawer_full() {
+                return Some("DFS");
             }
-        };
+            if let Some(reason) = self.conflicting_status() {
+                return Some(reason);
+            }
+        }
+        Some(code)
+    }
+    fn reported_code(&self) -> Option<&str> {
         let d = &self.data;
         match self.family {
             Family::FeederRobot => None,
@@ -196,7 +201,7 @@ impl Robot {
                     .or_else(|| lr4_cycle_state_status(text(&d["robotCycleState"])))
                     .or_else(|| lr4_lr4_status(text(&d["robotStatus"])));
                 if state == Some("RDY") {
-                    return lr4_display_code_status(display).or_else(|| drawer(state));
+                    return lr4_display_code_status(display).or(state);
                 }
                 state.or_else(|| d["robotStatus"].as_str())
             }
@@ -205,6 +210,9 @@ impl Robot {
                     return Some("OFFLINE");
                 }
                 let s = &d["state"];
+                if s["powerStatus"] == "Off" {
+                    return Some("OFF");
+                }
                 let mapped = lr5_cycle_state_status(
                     s["cycleState"]
                         .as_str()
@@ -215,7 +223,7 @@ impl Robot {
                 .or_else(|| lr5_display_code_status(text(&s["displayCode"])))
                 .or_else(|| lr5_status_indicator(text(&s["statusIndicator"]["type"])));
                 if mapped.is_some() {
-                    return drawer(mapped);
+                    return mapped;
                 }
                 let raw = s["status"].as_str().or_else(|| s["robotStatus"].as_str())?;
                 let upper = raw.trim().to_ascii_uppercase();
@@ -228,7 +236,9 @@ impl Robot {
                     s if s.contains("OFF") => Some("OFF"),
                     _ => None,
                 };
-                drawer(lr4_lr4_status(raw).or(fallback)).or_else(|| s["status"].as_str())
+                lr4_lr4_status(raw)
+                    .or(fallback)
+                    .or_else(|| s["status"].as_str())
             }
         }
     }
@@ -238,16 +248,21 @@ impl Robot {
             .unwrap_or("Unknown")
     }
     pub fn wait_minutes(&self) -> i64 {
+        self.reported_wait()
+            .unwrap_or(if self.family == Family::FeederRobot {
+                0
+            } else {
+                7
+            })
+    }
+    fn reported_wait(&self) -> Option<i64> {
         match self.family {
             Family::LitterRobot3 => self.data["cleanCycleWaitTimeMinutes"]
                 .as_str()
-                .and_then(|s| i64::from_str_radix(s, 16).ok())
-                .unwrap_or(7),
-            Family::LitterRobot4 => integer(&self.data["cleanCycleWaitTime"]).unwrap_or(7),
-            Family::LitterRobot5 => {
-                integer(&self.data["litterRobotSettings"]["cycleDelay"]).unwrap_or(7)
-            }
-            Family::FeederRobot => 0,
+                .and_then(|s| i64::from_str_radix(s, 16).ok()),
+            Family::LitterRobot4 => integer(&self.data["cleanCycleWaitTime"]),
+            Family::LitterRobot5 => integer(&self.data["litterRobotSettings"]["cycleDelay"]),
+            Family::FeederRobot => None,
         }
     }
     pub(super) fn version5(&self, key: &str, fallback: &str) -> Option<&Value> {
@@ -326,8 +341,11 @@ impl Robot {
         let now = Utc::now().with_timezone(&tz);
         let window = schedule.as_ref().and_then(|s| s.window(now));
         let enabled = match self.family {
-            Family::LitterRobot3 => flag(&data["sleepModeActive"]),
-            _ => schedule.as_ref().is_some_and(SleepSchedule::enabled),
+            Family::LitterRobot3 => schedule::lr3_enabled(&data["sleepModeActive"]),
+            _ => schedule
+                .as_ref()
+                .filter(|s| !s.days.is_empty())
+                .map(SleepSchedule::enabled),
         };
         let sleeping = match self.family {
             Family::LitterRobot3 => window.is_some_and(|(start, end)| start <= now && now < end),
@@ -349,7 +367,7 @@ impl Robot {
             "is_waste_drawer_full": self.is_waste_drawer_full(),
             "cycle_capacity": self.cycle_capacity(),
             "cycle_count": self.cycle_count(),
-            "clean_cycle_wait_time_minutes": self.wait_minutes(),
+            "clean_cycle_wait_time_minutes": self.reported_wait(),
             "is_sleeping": sleeping,
             "sleep_mode_enabled": enabled,
             "sleep_schedule": schedule.as_ref().map(SleepSchedule::entries),
@@ -362,8 +380,8 @@ impl Robot {
     fn lr3_status(&self) -> Value {
         let data = &self.data;
         json!({
-            "panel_lock_enabled": flag(&data["panelLockActive"]),
-            "night_light_mode_enabled": flag(&data["nightLightActive"]),
+            "panel_lock_enabled": boolean(&data["panelLockActive"]),
+            "night_light_mode_enabled": boolean(&data["nightLightActive"]),
             "is_drawer_full_indicator_triggered": flag(&data["isDFITriggered"]),
             "last_seen": api::timestamp(&data["lastSeen"]),
             "setup_date": api::timestamp(&data["setupDate"]),
@@ -378,11 +396,11 @@ impl Robot {
         let panel_level =
             integer(&data["panelBrightnessLow"]).max(integer(&data["panelBrightnessHigh"]));
         json!({
-            "panel_lock_enabled": flag(&data["isKeypadLockout"]),
+            "panel_lock_enabled": boolean(&data["isKeypadLockout"]),
             "panel_brightness": level(panel_level),
             "night_light_mode": enum_name(&data["nightLightMode"], LIGHT_MODES),
-            "night_light_mode_enabled": data["nightLightMode"].as_str().unwrap_or("OFF") != "OFF",
-            "night_light_brightness": brightness,
+            "night_light_mode_enabled": enum_name(&data["nightLightMode"], LIGHT_MODES).as_str().map(|m| m != "OFF"),
+            "night_light_brightness": integer(&data["nightLightBrightness"]),
             "night_light_level": level(Some(brightness)),
             "globe_motor_fault_status": fault(&data["globeMotorFaultStatus"]),
             "globe_motor_retract_fault_status": fault(&data["globeMotorRetractFaultStatus"]),
@@ -427,11 +445,11 @@ impl Robot {
         let reported_time =
             |key: &str| api::timestamp(&state[key]).or_else(|| api::timestamp(&data[key]));
         let mut result = json!({
-            "panel_lock_enabled": flag(&panel["isKeypadLocked"]),
+            "panel_lock_enabled": boolean(&panel["isKeypadLocked"]),
             "panel_brightness": intensity,
             "night_light_mode": enum_name(&light["mode"], LIGHT_MODES),
-            "night_light_mode_enabled": light["mode"].as_str().is_some_and(|s| !s.eq_ignore_ascii_case("off")),
-            "night_light_brightness": brightness,
+            "night_light_mode_enabled": enum_name(&light["mode"], LIGHT_MODES).as_str().map(|m| m != "OFF"),
+            "night_light_brightness": integer(&light["brightness"]),
             "night_light_level": level(Some(brightness)),
             "night_light_color": light["color"],
             "night_light_rgb_color": lr5::rgb(&light["color"]).ok(),
@@ -453,9 +471,11 @@ impl Robot {
             "firmware_update_status": state["espUpdateStatus"].as_str().or_else(|| state["firmwareUpdateStatus"].as_str()).unwrap_or("UNKNOWN"),
             "stm_update_status": state["stmUpdateStatus"].as_str().unwrap_or("UNKNOWN"),
             "is_pro": data["type"] == "LR5_PRO",
-            "privacy_mode": state["privacyMode"].as_str().unwrap_or("Normal"),
+            "privacy_mode": state["privacyMode"].as_str(),
             "sound_volume": integer(&sound["volume"]).unwrap_or(0),
-            "camera_audio_enabled": data["cameraAudioEnabled"].as_bool().unwrap_or_else(|| flag(&sound["cameraAudioEnabled"])),
+            "camera_audio_enabled": data.get("cameraAudioEnabled").unwrap_or(&sound["cameraAudioEnabled"]).as_bool(),
+            "camera_audio_verified_at": data["cameraAudioVerifiedAt"].as_str(),
+            "camera_audio_pending": data["cameraAudioPending"].as_bool(),
             "next_filter_replacement_date": api::timestamp(&data["nextFilterReplacementDate"]).map(api::datetime_str),
             "is_smart_weight_enabled": flag(&data["litterRobotSettings"]["isSmartWeightEnabled"])
         });

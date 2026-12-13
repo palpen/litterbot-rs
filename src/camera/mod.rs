@@ -1,4 +1,5 @@
 //! Litter-Robot 5 Pro camera inventory, recordings and WebRTC signaling.
+mod download;
 mod signaling;
 pub use signaling::{CameraSignalingRelay, IceCandidate, RelayEvent};
 #[cfg(feature = "camera")]
@@ -15,15 +16,29 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use reqwest::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
 use url::Url;
 
 const WATFORD_API: &str = "https://watford.ienso-dev.com";
+const SIGNALING: &str = "wss://watford.ienso-dev.com/api/signaling";
 const SETTINGS_API: &str = "https://7mnuil943l.execute-api.us-east-1.amazonaws.com/prod/v1";
 const INVENTORY_API: &str = "https://rrntg65uwf.execute-api.us-east-1.amazonaws.com/prod/v1";
 const FRONT: &str = "sensor_0_1080p";
 const GLOBE: &str = "sensor_1_720p";
 pub const MAX_VIDEO_PAGES: usize = 50;
+const MAX_VIDEO_ITEMS: usize = 10_000;
+
+fn require_success(response: Response) -> Result<Response> {
+    if !response.status().is_success() {
+        return Err(Error::Status(response.status()));
+    }
+    Ok(response)
+}
+
+async fn camera_json(response: Response) -> Result<Value> {
+    let body = crate::session::read_body(require_success(response)?).await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| Error::Protocol("Invalid camera JSON response".into()))
+}
 
 /// Build a URL with each opaque device or clip ID encoded as a single segment.
 fn endpoint(base: &str, segments: &[&str]) -> Result<Url> {
@@ -66,7 +81,8 @@ fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
         .or_else(|| s.parse::<NaiveDateTime>().ok().map(|dt| dt.and_utc()))
 }
 
-/// The camera's session token and TURN credentials are short-lived.
+/// The session token, TURN credentials and raw response are confidential.
+/// Do not log the session or its signaling URL.
 #[derive(Clone)]
 pub struct CameraSession {
     pub session_id: String,
@@ -75,6 +91,8 @@ pub struct CameraSession {
     pub signaling_url: String,
     pub turn_servers: Vec<Value>,
     pub raw: Value,
+    #[cfg(test)]
+    loopback: Option<std::net::SocketAddr>,
 }
 
 impl CameraSession {
@@ -91,19 +109,60 @@ impl CameraSession {
             session_id: string(&raw, "sessionId").unwrap_or_default(),
             session_token: string(&raw, "sessionToken").unwrap_or_default(),
             session_expiration: timestamp(&raw["sessionExpiration"]),
-            signaling_url: string(&raw, "signalingURL")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "wss://watford.ienso-dev.com/api/signaling".into()),
+            signaling_url: string(&raw, "signalingURL").unwrap_or_else(|| SIGNALING.into()),
             turn_servers,
             raw,
+            #[cfg(test)]
+            loopback: None,
         }
     }
 
-    pub fn ws_url(&self) -> Result<Url> {
-        let mut url = Url::parse(&self.signaling_url)
+    #[cfg(test)]
+    fn local_test_session(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        let mut session = Self::from_response(json!({
+            "sessionId":"test-session", "sessionToken":"test-only", "sessionExpiration":4102444800u64
+        }));
+        session.loopback = Some(address);
+        session
+    }
+
+    fn validate(&self) -> Result<Url> {
+        if self.session_id.trim().is_empty()
+            || self.session_token.trim().is_empty()
+            || self.is_expired()
+        {
+            return Err(Error::Protocol(
+                "Missing or expired camera credentials".into(),
+            ));
+        }
+        let url = Url::parse(&self.signaling_url)
             .map_err(|_| Error::Protocol("Invalid signaling URL".into()))?;
-        if !matches!(url.scheme(), "ws" | "wss") {
-            return Err(Error::Protocol("Expected a WebSocket signaling URL".into()));
+        if url.scheme() != "wss"
+            || url.host_str() != Some("watford.ienso-dev.com")
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/api/signaling"
+            || url.fragment().is_some()
+            || url
+                .query_pairs()
+                .any(|(key, _)| key.eq_ignore_ascii_case("accessToken"))
+        {
+            return Err(Error::Protocol(
+                "Untrusted camera signaling destination".into(),
+            ));
+        }
+        validate_ice(&self.turn_servers)?;
+        Ok(url)
+    }
+
+    /// The returned URL includes a bearer credential required by the signaling protocol.
+    pub fn ws_url(&self) -> Result<Url> {
+        let mut url = self.validate()?;
+        #[cfg(test)]
+        if let Some(addr) = self.loopback {
+            url = Url::parse(&format!("ws://{addr}")).expect("loopback test address");
         }
         url.query_pairs_mut()
             .append_pair("accessToken", &self.session_token);
@@ -112,8 +171,41 @@ impl CameraSession {
 
     pub fn is_expired(&self) -> bool {
         self.session_expiration
-            .is_some_and(|time| Utc::now() >= time)
+            .is_none_or(|time| Utc::now() >= time)
     }
+}
+
+// Only accept relay and discovery endpoints matching the pinned camera fixture.
+// Parse every alias, even when another alias takes priority in the WebRTC client.
+fn validate_ice(servers: &[Value]) -> Result<()> {
+    let invalid = || Error::Protocol("Unexpected camera ICE server".into());
+    for server in servers {
+        if !server.is_object() {
+            return Err(invalid());
+        }
+        for key in ["turnUrl", "stunUrl", "urls", "uris"] {
+            let Some(value) = server.get(key) else {
+                continue;
+            };
+            let urls = value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(value));
+            for url in urls {
+                if !matches!(
+                    url.as_str(),
+                    Some(
+                        "turn:coturn.watford-prod.ienso-dev.com:443?transport=tcp"
+                            | "turns:coturn.watford-prod.ienso-dev.com:443?transport=tcp"
+                            | "stun:coturn.watford-prod.ienso-dev.com:3478"
+                    )
+                ) {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct VideoClip {
@@ -206,6 +298,7 @@ pub struct CameraClient {
     device_id: String,
     api_key: Option<String>,
     timezone: Option<String>,
+    media_origins: HashSet<url::Origin>,
 }
 
 fn http_error(error: reqwest::Error) -> Error {
@@ -220,6 +313,7 @@ impl CameraClient {
             device_id: device_id.into(),
             api_key: api_key.map(str::to_owned),
             timezone: None,
+            media_origins: HashSet::new(),
         }
     }
 
@@ -234,26 +328,52 @@ impl CameraClient {
         body: Option<&Value>,
         settings_auth: bool,
     ) -> Result<Response> {
-        let mut builder = self
-            .session
-            .http()
-            .request(method, self.session.route(url.as_str())?)
-            .bearer_auth(self.session.id_token().await?);
-        if settings_auth && let Some(key) = &self.api_key {
-            builder = builder.header("x-api-key", key);
+        // Validate before attaching account credentials or applying the test-only route.
+        let trusted = if settings_auth {
+            &[SETTINGS_API, INVENTORY_API][..]
+        } else {
+            &[WATFORD_API][..]
+        };
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || !trusted
+                .iter()
+                .any(|base| Url::parse(base).is_ok_and(|u| u.origin() == url.origin()))
+        {
+            return Err(Error::Invalid("Untrusted camera API endpoint".into()));
         }
-        if let Some(value) = body {
-            builder = builder.json(value);
+        let dest = self.session.route(url.as_str())?;
+        let build = |token: &str| -> Result<reqwest::RequestBuilder> {
+            let mut req = self
+                .session
+                .http()
+                .request(method.clone(), dest.clone())
+                .bearer_auth(token);
+            if settings_auth && let Some(key) = &self.api_key {
+                let mut header = reqwest::header::HeaderValue::from_str(key)
+                    .map_err(|_| Error::Invalid("Invalid camera API key".into()))?;
+                header.set_sensitive(true);
+                req = req.header("x-api-key", header);
+            }
+            if let Some(value) = body {
+                req = req.json(value);
+            }
+            Ok(req)
+        };
+        let token = self.session.id_token().await?;
+        let response = build(&token)?.send().await.map_err(http_error)?;
+        // The Watford session-creation GET can start the camera. Never replay it.
+        if response.status() == StatusCode::UNAUTHORIZED && method == Method::GET && settings_auth {
+            drop(response);
+            let fresh = self.session.refresh_after_unauthorized(&token).await?;
+            return build(&fresh)?.send().await.map_err(http_error);
         }
-        builder.send().await.map_err(http_error)
+        Ok(response)
     }
 
-    async fn get(&self, url: Url) -> Result<Option<Value>> {
+    async fn get(&self, url: Url) -> Result<Value> {
         let resp = self.request(Method::GET, url, None, true).await?;
-        if !resp.status().is_success() {
-            return Ok(None);
-        }
-        resp.json().await.map(Some).map_err(http_error)
+        camera_json(resp).await
     }
 
     fn device_url(&self, base: &str, suffix: &[&str]) -> Result<Url> {
@@ -275,18 +395,13 @@ impl CameraClient {
         )?;
         url.query_pairs_mut()
             .append_pair("autoStart", if auto_start { "true" } else { "false" });
-        let raw: Value = self
-            .request(Method::GET, url, None, false)
-            .await?
-            .error_for_status()
-            .map_err(http_error)?
-            .json()
-            .await
-            .map_err(http_error)?;
-        if !raw.is_object() {
-            return Err(Error::Protocol("Unexpected camera session response".into()));
+        if !self.validate_device_ownership().await? {
+            return Err(Error::Auth("Camera ownership was not confirmed".into()));
         }
-        Ok(CameraSession::from_response(raw))
+        let raw = camera_json(self.request(Method::GET, url, None, false).await?).await?;
+        let session = CameraSession::from_response(raw);
+        session.validate()?;
+        Ok(session)
     }
 
     pub async fn validate_device_ownership(&self) -> Result<bool> {
@@ -299,13 +414,13 @@ impl CameraClient {
         ) {
             return Ok(false);
         }
-        resp.error_for_status().map_err(http_error)?;
+        require_success(resp)?;
         Ok(true)
     }
 
     pub async fn get_settings(&self, settings_type: &str) -> Result<Option<Value>> {
         let url = self.device_url(SETTINGS_API, &["reported-settings", settings_type])?;
-        let data = self.get(url).await?.unwrap_or_default();
+        let data = self.get(url).await?;
         Ok(data["reportedSettings"]
             .as_array()
             .into_iter()
@@ -318,11 +433,11 @@ impl CameraClient {
 
     async fn patch_settings(&self, settings_type: &str, payload: Value) -> Result<bool> {
         let url = self.device_url(SETTINGS_API, &["desired-settings", settings_type])?;
-        Ok(self
-            .request(Method::PATCH, url, Some(&payload), true)
-            .await?
-            .status()
-            .is_success())
+        require_success(
+            self.request(Method::PATCH, url, Some(&payload), true)
+                .await?,
+        )?;
+        Ok(true)
     }
 
     pub async fn get_video_settings(&self) -> Result<Option<Value>> {
@@ -365,19 +480,36 @@ impl CameraClient {
         self.set_camera_canvas(canvas).await
     }
 
-    pub async fn set_audio_enabled(&self, enabled: bool) -> Result<bool> {
+    async fn request_audio(&self, enabled: bool) -> Result<()> {
         self.patch_settings(
             "audioSettings",
             json!({"audio_in":{"global":{"mute":!enabled}}}),
         )
-        .await
+        .await?;
+        Ok(())
+    }
+
+    async fn read_audio(&self) -> Result<Option<bool>> {
+        Ok(self
+            .get_audio_settings()
+            .await?
+            .and_then(|settings| settings["audio_in"]["global"]["mute"].as_bool())
+            .map(|mute| !mute))
+    }
+
+    /// Requests a microphone change and checks the device's reported mute state.
+    /// If the setting is still pending, refresh the reported settings before retrying.
+    pub async fn set_audio_enabled(&self, enabled: bool) -> Result<bool> {
+        self.request_audio(enabled).await?;
+        confirm_audio(enabled, self.read_audio().await)
     }
 
     pub async fn get_camera_info(&self) -> Result<Option<Value>> {
-        Ok(self
-            .get(self.device_url(INVENTORY_API, &[])?)
-            .await?
-            .filter(Value::is_object))
+        let data = self.get(self.device_url(INVENTORY_API, &[])?).await?;
+        if !data.is_object() {
+            return Err(Error::Protocol("Expected camera metadata".into()));
+        }
+        Ok(Some(data))
     }
 
     pub async fn get_camera_status(&self) -> Result<Option<String>> {
@@ -392,18 +524,18 @@ impl CameraClient {
         if let Some(n) = limit {
             url.query_pairs_mut().append_pair("limit", &n.to_string());
         }
-        let value = self.get(url).await?.unwrap_or_default();
-        Ok(value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v.is_object())
-            .take(limit.unwrap_or(usize::MAX))
-            .cloned()
-            .collect())
+        let Value::Array(mut events) = self.get(url).await? else {
+            return Err(Error::Protocol("Expected camera events".into()));
+        };
+        if events.iter().any(|event| !event.is_object()) {
+            return Err(Error::Protocol("Malformed camera event".into()));
+        }
+        events.truncate(limit.unwrap_or(usize::MAX));
+        Ok(events)
     }
 
-    /// Returns clips in service order. A later failed page yields the clips already loaded.
+    /// Returns clips in service order, up to the requested limit or page count.
+    /// A later failed page returns `Error::CameraPartial`, never a truncated success.
     pub async fn get_videos(
         &self,
         date: Option<NaiveDate>,
@@ -411,6 +543,11 @@ impl CameraClient {
         timezone: Option<&str>,
         max_pages: usize,
     ) -> Result<Vec<VideoClip>> {
+        if !(1..=MAX_VIDEO_PAGES).contains(&max_pages) {
+            return Err(Error::Invalid(format!(
+                "Expected 1 to {MAX_VIDEO_PAGES} camera pages"
+            )));
+        }
         let mut url = self.device_url(INVENTORY_API, &["videos"])?;
         if let Some(date) = date {
             url.path_segments_mut()
@@ -433,15 +570,42 @@ impl CameraClient {
                 .clear()
                 .append_pair("page", &page.to_string())
                 .append_pair("timezone", &tz);
-            let items = match self.get(url.clone()).await {
-                Ok(Some(Value::Array(items))) => items,
-                Err(err) if page == 1 => return Err(err),
-                _ => break,
+            let failure = |loaded: usize, source: Error| {
+                if page == 1 {
+                    source
+                } else {
+                    Error::CameraPartial {
+                        loaded,
+                        source: Box::new(source),
+                    }
+                }
+            };
+            let data = self
+                .get(url.clone())
+                .await
+                .map_err(|e| failure(clips.len(), e))?;
+            let Value::Array(items) = data else {
+                return Err(failure(
+                    clips.len(),
+                    Error::Protocol("Expected camera clips".into()),
+                ));
             };
             let previous = clips.len();
-            for item in items.into_iter().filter(Value::is_object) {
+            for item in items {
                 let clip = VideoClip::from_response(item);
+                if clip.id.trim().is_empty() {
+                    return Err(failure(
+                        clips.len(),
+                        Error::Protocol("Missing camera clip ID".into()),
+                    ));
+                }
                 if seen.insert(clip.id.clone()) {
+                    if clips.len() >= MAX_VIDEO_ITEMS {
+                        return Err(failure(
+                            clips.len(),
+                            Error::Protocol("Camera clip limit exceeded".into()),
+                        ));
+                    }
                     clips.push(clip);
                 }
                 if clips.len() == limit {
@@ -458,9 +622,10 @@ impl CameraClient {
     pub async fn get_video_playback(&self, clip_id: &str) -> Result<Option<VideoPlayback>> {
         let url = endpoint(INVENTORY_API, &["camera-videos", clip_id])?;
         let resp = self.request(Method::GET, url, None, true).await?;
-        if !resp.status().is_success() {
+        if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
+        let resp = require_success(resp)?;
         let cookies = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -469,67 +634,26 @@ impl CameraClient {
             .filter(|(key, _)| key.starts_with("CloudFront-"))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        let raw: Value = resp.json().await.map_err(http_error)?;
-        Ok(raw.is_object().then(|| VideoPlayback {
+        let raw = camera_json(resp).await?;
+        self.validate_playback(&raw)?;
+        Ok(Some(VideoPlayback {
             clip_id: clip_id.into(),
             hls_url: string(&raw, "hlsUrl"),
             cookies,
             raw,
         }))
     }
+}
 
-    pub async fn fetch_video_chunks(&self, clip_id: &str) -> Result<Option<Vec<Vec<u8>>>> {
-        let Some(playback) = self.get_video_playback(clip_id).await? else {
-            return Ok(None);
-        };
-        let mut chunks = Vec::new();
-        for chunk in playback.chunks() {
-            // The CDN signs the URL. Account and inventory credentials belong only on the detail request.
-            let bytes = self
-                .session
-                .http()
-                .get(chunk.download_url)
-                .send()
-                .await
-                .map_err(http_error)?
-                .error_for_status()
-                .map_err(http_error)?
-                .bytes()
-                .await
-                .map_err(http_error)?;
-            chunks.push(bytes.to_vec());
-        }
-        Ok(Some(chunks))
-    }
-
-    /// Writes separate MP4 chunks because a clip can switch resolution between cameras.
-    pub async fn download_video(
-        &self,
-        clip_id: &str,
-        directory: &Path,
-    ) -> Result<Option<Vec<PathBuf>>> {
-        if clip_id.contains(['/', '\\'])
-            || Path::new(clip_id).file_name().and_then(|s| s.to_str()) != Some(clip_id)
-        {
-            return Err(Error::Invalid("Clip ID must be a file name".into()));
-        }
-        let Some(chunks) = self.fetch_video_chunks(clip_id).await? else {
-            return Ok(None);
-        };
-        let mut paths = Vec::new();
-        if !chunks.is_empty() {
-            tokio::fs::create_dir_all(directory)
-                .await
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-        }
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            let path = directory.join(format!("{clip_id}_{i:02}.mp4"));
-            tokio::fs::write(&path, chunk)
-                .await
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-            paths.push(path);
-        }
-        Ok(Some(paths))
+fn confirm_audio(desired: bool, reported: Result<Option<bool>>) -> Result<bool> {
+    match reported {
+        Ok(Some(value)) if value == desired => Ok(true),
+        Ok(Some(_)) => Err(Error::Protocol(
+            "Audio change requested but camera still reports the opposite state".into(),
+        )),
+        _ => Err(Error::Protocol(
+            "Audio change requested but microphone state is unconfirmed".into(),
+        )),
     }
 }
 
@@ -554,29 +678,33 @@ impl Robot {
         Ok(camera)
     }
 
+    /// Success requires a matching readback from the reported settings API.
     pub async fn set_camera_audio(&mut self, session: &Session, enabled: bool) -> Result<bool> {
-        let changed = self
-            .camera_client(session)?
-            .set_audio_enabled(enabled)
-            .await?;
-        if changed {
-            self.data["cameraAudioEnabled"] = enabled.into();
+        let camera = self.camera_client(session)?;
+        self.data["cameraAudioPending"] = enabled.into();
+        self.data["cameraAudioEnabled"] = Value::Null;
+        if let Err(err) = camera.request_audio(enabled).await {
+            if matches!(&err, Error::Status(code) if code.is_client_error()) {
+                self.data["cameraAudioPending"] = Value::Null;
+            }
+            return Err(err);
         }
-        Ok(changed)
+        confirm_audio(enabled, self.refresh_camera_audio_enabled(session).await)
     }
 
     pub async fn refresh_camera_audio_enabled(
         &mut self,
         session: &Session,
     ) -> Result<Option<bool>> {
-        let value = self
-            .camera_client(session)?
-            .get_audio_settings()
-            .await?
-            .and_then(|settings| settings["audio_in"]["global"]["mute"].as_bool())
-            .map(|mute| !mute);
+        // Keep the last verification time, but never publish the stale reading.
+        self.data["cameraAudioEnabled"] = Value::Null;
+        let value = self.camera_client(session)?.read_audio().await?;
         if let Some(enabled) = value {
             self.data["cameraAudioEnabled"] = enabled.into();
+            self.data["cameraAudioVerifiedAt"] = Utc::now().to_rfc3339().into();
+            if self.data["cameraAudioPending"] == enabled {
+                self.data["cameraAudioPending"] = Value::Null;
+            }
         }
         Ok(value)
     }
@@ -609,7 +737,8 @@ mod tests {
         assert_eq!(clip.event_type.as_deref(), Some("PET_VISIT"));
         assert!(clip.created_at.is_some());
         let escaped = CameraSession::from_response(
-            json!({"signalingURL":"wss://example.org/stream?version=2","sessionToken":"a/+?= &"}),
+            json!({"signalingURL":format!("{SIGNALING}?version=2"),"sessionToken":"a/+?= &",
+                "sessionId":"test","sessionExpiration":4102444800u64}),
         );
         assert_eq!(
             escaped
@@ -626,7 +755,7 @@ mod tests {
     async fn fake_camera() -> (Session, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let claims = URL_SAFE_NO_PAD.encode(json!({"exp":4102444800u64,"mid":"test"}).to_string());
-        let mut session = Session::new(Some(Tokens {
+        let mut session = Session::new_mock(Some(Tokens {
             access_token: "test-token".into(),
             id_token: format!("e30.{claims}.x"),
             refresh_token: None,
@@ -665,7 +794,6 @@ mod tests {
     #[tokio::test]
     async fn paginates_clips_and_never_sends_account_credentials_with_signed_downloads() {
         let (session, listener) = fake_camera().await;
-        let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             for (page, body) in [
                 (1, r#"[{"id":1},{"id":"2"}]"#),
@@ -679,7 +807,7 @@ mod tests {
                 assert!(req.to_lowercase().contains("authorization: bearer "));
                 assert!(req.to_lowercase().contains("x-api-key: test-key"));
             }
-            let detail = json!({"hlsUrl":"https://cdn.example/clip.m3u8","chunks":[{"id":12,"downloadUrl":format!("http://{addr}/chunk?sig=A%2BB")}]});
+            let detail = json!({"hlsUrl":"https://cdn.example/clip.m3u8","chunks":[{"id":12,"downloadUrl":"https://cdn.example/chunk?sig=A%2BB"}]});
             let cookies =
                 "Set-Cookie: CloudFront-Policy=value; Secure\r\nSet-Cookie: unrelated=skip\r\n";
             for _ in 0..2 {
@@ -692,7 +820,9 @@ mod tests {
                 assert!(!chunk.to_lowercase().contains(private));
             }
         });
-        let mut cam = CameraClient::new(session, "dev", Some("test-key"));
+        let mut cam = CameraClient::new(session, "dev", Some("test-key"))
+            .with_media_origins(&["https://cdn.example"])
+            .unwrap();
         cam.timezone = Some("Australia/Sydney".into());
         let clips = cam
             .get_videos(None, None, None, MAX_VIDEO_PAGES)
@@ -712,18 +842,207 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_cache_tracks_successful_changes_and_reported_settings() {
+    async fn ownership_must_be_affirmative_before_creating_a_session() {
+        let (session, listener) = fake_camera().await;
+        let cam = CameraClient::new(session, "dev", Some("test-key"));
+        let server = tokio::spawn(async move {
+            for status in ["302 Found", "403 Forbidden", "204 No Content"] {
+                let req = exchange(&listener, status, "", "").await;
+                assert!(req.starts_with("POST /prod/v1/auth/validate-token "));
+            }
+            let mut raw = fixture()["CAMERA_SESSION_RESPONSE"].clone();
+            raw["sessionExpiration"] = json!(4102444800u64);
+            let req = exchange(&listener, "200 OK", "", &raw.to_string()).await;
+            assert!(req.starts_with(
+                "GET /api/device-manager/client/generate-session/dev?autoStart=true "
+            ));
+            assert!(!req.to_lowercase().contains("x-api-key:"));
+        });
+        assert!(matches!(
+            cam.validate_device_ownership().await,
+            Err(Error::Status(StatusCode::FOUND))
+        ));
+        assert!(matches!(
+            cam.generate_session(true).await,
+            Err(Error::Auth(_))
+        ));
+        assert!(cam.generate_session(true).await.unwrap().ws_url().is_ok());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn signaling_requires_trusted_destinations_and_live_credentials() {
+        let mut raw = fixture()["CAMERA_SESSION_RESPONSE"].clone();
+        raw["sessionExpiration"] = json!(4102444800u64);
+        assert!(CameraSession::from_response(raw.clone()).ws_url().is_ok());
+        for (key, value) in [
+            ("sessionExpiration", json!(0)),
+            ("sessionExpiration", Value::Null),
+            ("sessionId", json!(" ")),
+            ("sessionToken", json!("")),
+            (
+                "signalingURL",
+                json!("ws://watford.ienso-dev.com/api/signaling"),
+            ),
+            (
+                "signalingURL",
+                json!("wss://watford.ienso-dev.com.example/api/signaling"),
+            ),
+            (
+                "signalingURL",
+                json!("wss://watford.ienso-dev.com:8443/api/signaling"),
+            ),
+            (
+                "signalingURL",
+                json!("wss://x@watford.ienso-dev.com/api/signaling"),
+            ),
+            (
+                "signalingURL",
+                json!(format!("{SIGNALING}?accessToken=unexpected")),
+            ),
+            ("turnServer", json!({"urls":["turn:other.example:443"]})),
+        ] {
+            let mut bad = raw.clone();
+            bad[key] = value;
+            assert!(CameraSession::from_response(bad).ws_url().is_err(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn camera_inventory_distinguishes_errors_partial_results_and_empty_lists() {
+        let (session, listener) = fake_camera().await;
+        let cam = CameraClient::new(session, "dev", None);
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("403 Forbidden", ""),
+                ("429 Too Many Requests", ""),
+                ("503 Unavailable", ""),
+                ("200 OK", "[]"),
+                ("200 OK", r#"[{"id":1}]"#),
+                ("503 Unavailable", ""),
+                ("404 Not Found", ""),
+                ("403 Forbidden", ""),
+            ] {
+                exchange(&listener, status, "", body).await;
+            }
+        });
+        for expected in [403, 429, 503] {
+            assert!(
+                matches!(cam.get_videos(None,None,None,2).await, Err(Error::Status(code)) if code.as_u16()==expected)
+            );
+        }
+        assert!(
+            cam.get_videos(None, None, None, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(cam.get_videos(None,None,None,2).await,
+            Err(Error::CameraPartial{loaded:1, source}) if matches!(*source, Error::Status(StatusCode::SERVICE_UNAVAILABLE))));
+        assert!(cam.get_video_playback("1").await.unwrap().is_none());
+        assert!(matches!(
+            cam.get_video_playback("1").await,
+            Err(Error::Status(StatusCode::FORBIDDEN))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_destinations_require_explicit_approved_https_origins() {
+        let (session, _listener) = fake_camera().await;
+        let cam = CameraClient::new(session, "dev", None);
+        let details = |url| json!({"chunks":[{"id":1,"downloadUrl":url}]});
+        assert!(
+            cam.validate_playback(&details("https://cdn.example/clip"))
+                .is_err()
+        );
+        for origin in [
+            "http://cdn.example",
+            "https://*.example",
+            "https://cdn.example/path",
+        ] {
+            assert!(cam.clone().with_media_origins(&[origin]).is_err());
+        }
+        let cam = cam.with_media_origins(&["https://cdn.example"]).unwrap();
+        for url in [
+            "http://cdn.example/clip",
+            "https://other.example/clip",
+            "https://cdn.example:8443/clip",
+            "https://user@cdn.example/clip",
+            "https://cdn.example.other/clip",
+        ] {
+            assert!(cam.validate_playback(&details(url)).is_err());
+            assert!(cam.validate_playback(&json!({"hlsUrl":url})).is_err());
+        }
+        assert!(cam.validate_playback(&json!({"chunks":[{}]})).is_err());
+        assert!(
+            cam.validate_playback(
+                &json!({"chunks": vec![json!({"downloadUrl":"https://cdn.example/clip"});129]})
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_is_private_exclusive_and_rolls_back_partial_results() {
+        let (session, listener) = fake_camera().await;
+        let cam = CameraClient::new(session, "dev", None)
+            .with_media_origins(&["https://cdn.example"])
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let detail = json!({"chunks":[{"downloadUrl":"https://cdn.example/part1"},
+                {"downloadUrl":"https://cdn.example/part2"}]})
+            .to_string();
+            for status in ["302 Found", "200 OK"] {
+                exchange(&listener, "200 OK", "", &detail).await;
+                exchange(&listener, "200 OK", "", "first chunk").await;
+                exchange(&listener, status, "", "second chunk").await;
+            }
+            // On a filename collision, there must be no chunk requests.
+            exchange(&listener, "200 OK", "", &detail).await;
+        });
+        let dir = std::env::temp_dir().join(format!("litterbot-{}", uuid::Uuid::new_v4()));
+        assert!(cam.download_video("../clip", &dir).await.is_err());
+        assert!(matches!(
+            cam.download_video("clip", &dir).await,
+            Err(Error::Status(StatusCode::FOUND))
+        ));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let paths = cam.download_video("clip", &dir).await.unwrap().unwrap();
+        assert_eq!(paths.len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&paths[0]).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(cam.download_video("clip", &dir).await.is_err());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first chunk");
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"second chunk");
+        std::fs::remove_dir_all(dir).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_changes_require_confirmation_and_cannot_shadow_newer_reports() {
         let (session, listener) = fake_camera().await;
         let server = tokio::spawn(async move {
-            let response = fixture()["CAMERA_AUDIO_SETTINGS_RESPONSE"].to_string();
+            let mut response = fixture()["CAMERA_AUDIO_SETTINGS_RESPONSE"].clone();
             let req = exchange(&listener, "204 No Content", "", "").await;
             assert!(
                 req.starts_with("PATCH /prod/v1/cameras/device/desired-settings/audioSettings ")
             );
-            let req = exchange(&listener, "200 OK", "", &response).await;
+            let req = exchange(&listener, "200 OK", "", &response.to_string()).await;
             assert!(
                 req.starts_with("GET /prod/v1/cameras/device/reported-settings/audioSettings ")
             );
+            exchange(&listener, "204 No Content", "", "").await;
+            exchange(&listener, "200 OK", "", &response.to_string()).await;
+            response["reportedSettings"][0]["data"]["audio_in"]["global"]["mute"] = false.into();
+            exchange(&listener, "200 OK", "", &response.to_string()).await;
+            exchange(&listener, "503 Service Unavailable", "", "").await;
         });
         let mut robot = Robot::new(
             Family::LitterRobot5,
@@ -731,13 +1050,24 @@ mod tests {
         )
         .unwrap();
         assert!(robot.has_camera());
-        assert!(robot.set_camera_audio(&session, true).await.unwrap());
-        assert_eq!(robot.data["cameraAudioEnabled"], true);
+        assert!(robot.set_camera_audio(&session, true).await.is_err());
+        assert_eq!(robot.data["cameraAudioEnabled"], false);
+        assert_eq!(robot.data["cameraAudioPending"], true);
+        assert!(robot.set_camera_audio(&session, false).await.unwrap());
+        assert!(robot.data["cameraAudioPending"].is_null());
+        assert!(robot.data["cameraAudioVerifiedAt"].is_string());
+        robot
+            .update(json!({"soundSettings":{"cameraAudioEnabled":true}}))
+            .unwrap();
+        assert_ne!(robot.status()["camera_audio_enabled"], false);
         assert_eq!(
             robot.refresh_camera_audio_enabled(&session).await.unwrap(),
-            Some(false)
+            Some(true)
         );
-        assert_eq!(robot.data["cameraAudioEnabled"], false);
+        assert_eq!(robot.status()["camera_audio_enabled"], true);
+        assert!(robot.refresh_camera_audio_enabled(&session).await.is_err());
+        assert!(robot.status()["camera_audio_enabled"].is_null());
+        assert!(robot.data["cameraAudioVerifiedAt"].is_string());
         server.await.unwrap();
     }
 }

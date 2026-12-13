@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use litterbot::{Account, Error, Family, Robot, Session};
+use litterbot::{Account, Family, Robot, Session};
 use serde_json::{Map, Value, json};
 
-use crate::tools::{Outcome, pets, resolve, summary};
+use crate::tools::{Outcome, message, pets, summary};
 
 fn needs_attention(state: &Value) -> bool {
     state["is_online"] != true
@@ -11,7 +11,8 @@ fn needs_attention(state: &Value) -> bool {
         || matches!(
             state["status"].as_str(),
             Some(
-                "Bonnet Removed"
+                "Motor Fault"
+                    | "Bonnet Removed"
                     | "Cat Sensor Fault"
                     | "Drawer Full"
                     | "Drawer Almost Full - 2 Cycles Left"
@@ -29,105 +30,150 @@ fn needs_attention(state: &Value) -> bool {
         )
 }
 
-fn clean_skip(state: &Value) -> Option<&str> {
-    if state["is_online"] != true {
-        return Some("offline");
+fn health(robot: &Robot) -> &'static str {
+    let s = robot.status();
+    if !robot.is_online()
+        || !robot.is_on()
+        || needs_attention(&s)
+        || s["is_gas_sensor_fault_detected"] == true
+        || s["is_laser_dirty"] == true
+    {
+        return "needs_attention";
     }
-    match state["status"].as_str().unwrap_or("unknown") {
-        "Ready" => None,
-        "Cat Detected" => Some("cat detected"),
-        "Cat Sensor Timing" => Some("cat sensor timing"),
-        "Clean Cycle In Progress" => Some("already cleaning"),
-        "Clean Cycle Complete" => Some("clean cycle completing"),
-        "Drawer Full" => Some("drawer full"),
-        "Drawer Almost Full - 2 Cycles Left" | "Drawer Almost Full - 1 Cycle Left" => {
-            Some("drawer almost full")
+    if robot.family == Family::FeederRobot {
+        if s["motor_jammed"] == true || s["chute_full"] == true || s["food_level"] == 0 {
+            return "needs_attention";
         }
-        "Off" => Some("powered off"),
-        "Offline" => Some("offline"),
-        "Clean Cycle Paused" => Some("paused"),
-        "Empty Cycle" => Some("empty cycle in progress"),
-        status => Some(status),
+        if !s["food_level"].is_number() || s["motor_jammed"] != false || s["chute_full"] != false {
+            return "unknown";
+        }
+    } else if s["status"] == "Unknown" || s["status"].is_null() {
+        return "unknown";
     }
+    "healthy"
 }
 
-pub async fn fleet(account: &mut Account, operation: &str, args: Value) -> Outcome {
-    account.refresh_robots().await.map_err(|e| e.to_string())?;
-    if matches!(operation, "household_digest" | "pet_usage_report") {
-        account.load_pets().await.map_err(|e| e.to_string())?;
+fn assign_visits(rows: &[Value], counts: &mut BTreeMap<String, usize>) -> usize {
+    let mut unassigned = 0;
+    for visit in rows.iter().filter(|row| row["action"] == "PET_VISIT") {
+        if let Some(count) = visit["pet_id"].as_str().and_then(|id| counts.get_mut(id)) {
+            *count += 1;
+        } else {
+            unassigned += 1;
+        }
     }
+    unassigned
+}
+
+async fn usage(account: &mut Account) -> Value {
+    let mut counts = account
+        .pets
+        .iter()
+        .map(|pet| (pet.id().to_owned(), 0))
+        .collect();
+    let mut robots = Vec::new();
+    let mut supported = 0;
+    for robot in &mut account.robots {
+        let mut coverage = json!({"id":robot.id(),"name":robot.name()});
+        if robot.family != Family::LitterRobot5 {
+            coverage["error"] = json!("Pet attribution unavailable for this model.");
+        } else {
+            match robot
+                .execute(
+                    &account.session,
+                    "get_activity_history",
+                    &json!({"limit":100}),
+                )
+                .await
+            {
+                Ok(Value::Array(rows)) => {
+                    supported += 1;
+                    let dates = rows.iter().filter_map(|row| row["timestamp"].as_str());
+                    coverage["records"] = json!(rows.len());
+                    coverage["first_at"] = json!(dates.clone().min());
+                    coverage["last_at"] = json!(dates.max());
+                    coverage["unassigned_visits"] = json!(assign_visits(&rows, &mut counts));
+                }
+                Ok(_) => coverage["error"] = json!("Invalid activity history."),
+                Err(e) => coverage["error"] = json!(message(&e)),
+            }
+        }
+        robots.push(coverage)
+    }
+    let pets = account
+        .pets
+        .iter()
+        .map(|p| {
+            json!({"id":p.id(),"name":p.name(),
+        "identified_visits":(supported>0).then(||counts[p.id()])})
+        })
+        .collect::<Vec<_>>();
+    json!({"robots":robots,"pets":pets,"scope":"Identifiable visits in at most 100 recent activity rows per LR5. See coverage and unassigned counts."})
+}
+
+pub async fn report(account: &mut Account, operation: &str, args: Value) -> Outcome {
     match operation {
         "fleet_overview" => {
-            let mut healthy = Vec::new();
-            let mut attention = Vec::new();
+            let mut fleet = json!({"healthy":[],"needs_attention":[],"unknown":[],"total_robots":account.robots.len()});
             for robot in &account.robots {
-                if robot.family != Family::FeederRobot && needs_attention(&robot.status()) {
-                    attention.push(summary(robot));
-                } else {
-                    healthy.push(summary(robot));
-                }
+                fleet[health(robot)]
+                    .as_array_mut()
+                    .expect("group")
+                    .push(summary(robot));
             }
-            Ok(
-                json!({"needs_attention":attention,"healthy":healthy,"total_robots":account.robots.len()}),
-            )
-        }
-        "clean_all_ready" => {
-            let mut cleaned = Vec::new();
-            let mut skipped = Vec::new();
-            for robot in &mut account.robots {
-                if robot.family == Family::FeederRobot {
-                    continue;
-                }
-                let state = robot.status();
-                let reason = match clean_skip(&state) {
-                    Some(reason) => reason,
-                    None => match robot
-                        .execute(&account.session, "start_cleaning", &json!({}))
-                        .await
-                    {
-                        Ok(v) if v != false => {
-                            cleaned.push(json!({"name":robot.name(),"status":"cleaning started"}));
-                            continue;
-                        }
-                        Ok(_) => "start_cleaning returned false",
-                        Err(_) => "failed to start cleaning",
-                    },
-                };
-                skipped.push(json!({"name":robot.name(),"reason":reason}));
-            }
-            Ok(json!({"cleaned":cleaned,"skipped":skipped}))
+            Ok(fleet)
         }
         "maintenance_forecast" => {
-            let mut result = Vec::new();
-            for robot in &mut account.robots {
-                if robot.family == Family::FeederRobot {
-                    continue;
-                }
+            let mut forecasts = Vec::new();
+            for robot in account
+                .robots
+                .iter_mut()
+                .filter(|r| r.family != Family::FeederRobot)
+            {
                 let state = robot.status();
+                let remaining = remaining_cycles(&state);
                 let insight = robot
                     .execute(&account.session, "get_insight", &json!({"days":7}))
-                    .await
-                    .unwrap_or_default();
-                let average = insight["average_cycles"].as_f64().unwrap_or_default();
-                let remaining = remaining_cycles(&state);
-                let days = (average > 0.0)
-                    .then(|| ((remaining as f64 / average) * 10.0).round_ties_even() / 10.0);
-                result.push(json!({"name":robot.name(),"waste_drawer_level":state["waste_drawer_level"],
-                    "cycles_remaining":remaining,"avg_cycles_per_day":average,"estimated_days_remaining":days}));
+                    .await;
+                let average = insight
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["average_cycles"].as_f64())
+                    .filter(|v| *v >= 0.);
+                let days = average
+                    .filter(|v| *v > 0.)
+                    .map(|v| ((remaining as f64 / v) * 10.).round_ties_even() / 10.);
+                let error = if average.is_none() {
+                    Some(
+                        insight
+                            .as_ref()
+                            .err()
+                            .map(message)
+                            .unwrap_or("Missing average."),
+                    )
+                } else {
+                    None
+                };
+                forecasts.push(json!({"id":robot.id(),"name":robot.name(),"waste_drawer_level":state["waste_drawer_level"],
+                    "cycles_remaining":remaining,"avg_cycles_per_day":average,"estimated_days_remaining":days,"error":error}));
             }
             let days = |r: &Value| {
                 r["estimated_days_remaining"]
                     .as_f64()
                     .unwrap_or(f64::INFINITY)
             };
-            result.sort_by(|a, b| days(a).total_cmp(&days(b)));
-            Ok(json!(result))
+            forecasts.sort_by(|a, b| days(a).total_cmp(&days(b)));
+            Ok(json!({"forecasts":forecasts}))
         }
         "household_digest" => {
             let mut alerts = Vec::new();
             let mut robots = Vec::new();
-            let mut total = 0u64;
+            let mut total = Some(0u64);
             for robot in &mut account.robots {
+                let group = health(robot);
+                if group != "healthy" {
+                    alerts.push(json!({"id":robot.id(),"name":robot.name(),"group":group,"status":robot.status()["status"]}));
+                }
                 if robot.family == Family::FeederRobot {
                     continue;
                 }
@@ -138,53 +184,33 @@ pub async fn fleet(account: &mut Account, operation: &str, args: Value) -> Outco
                         &json!({"days":args["days"]}),
                     )
                     .await;
-                let result = match insight {
-                    Ok(insight) => {
-                        total = total
-                            .saturating_add(insight["total_cycles"].as_u64().unwrap_or_default());
-                        json!({"name":robot.name(),"cycles":insight["total_cycles"],"average_per_day":insight["average_cycles"]})
-                    }
-                    Err(e) => {
-                        let error = if matches!(e, Error::Unsupported(_)) {
-                            "Insight data not supported on this model"
-                        } else {
-                            "Could not retrieve insight data"
-                        };
-                        json!({"name":robot.name(),"cycles":0,"error":error})
-                    }
+                let cycles = insight
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["total_cycles"].as_u64());
+                total = total.zip(cycles).and_then(|(a, b)| a.checked_add(b));
+                let error = if cycles.is_none() {
+                    Some(
+                        insight
+                            .as_ref()
+                            .err()
+                            .map(message)
+                            .unwrap_or("Missing cycle count."),
+                    )
+                } else {
+                    None
                 };
-                robots.push(result);
-                let state = robot.status();
-                if needs_attention(&state) {
-                    alerts.push(json!({"robot":robot.name(),"status":state["status"]}));
-                }
+                robots.push(json!({"id":robot.id(),"name":robot.name(),"cycles":cycles,
+                    "average_per_day":insight.as_ref().ok().and_then(|v|v["average_cycles"].as_f64()),"error":error}));
             }
             Ok(
-                json!({"period_days":args["days"],"total_cycles":total,"robots":robots,"pets":pets(account),"alerts":alerts}),
+                json!({"period_days":args["days"],"total_cycles":total,"partial":total.is_none(),
+                "robots":robots,"pets":pets(account),"alerts":alerts}),
             )
         }
-        "pet_usage_report" => {
-            let mut robots = Vec::new();
-            for robot in &mut account.robots {
-                if robot.family == Family::FeederRobot {
-                    continue;
-                }
-                let activities = robot
-                    .execute(
-                        &account.session,
-                        "get_activity_history",
-                        &json!({"limit":100}),
-                    )
-                    .await;
-                robots.push(match activities {
-                    Ok(Value::Array(a)) => json!({"name":robot.name(),"activity_count":a.len()}),
-                    _ => json!({"name":robot.name(),"activity_count":0,"error":"Could not retrieve activity"}),
-                });
-            }
-            Ok(json!({"robots":robots,"pets":pets(account)}))
-        }
+        "pet_usage_report" => Ok(usage(account).await),
         "robot_comparison" => Ok(comparison(account)),
-        _ => Err(format!("Unknown operation '{operation}'.")),
+        _ => Err("Unknown report.".into()),
     }
 }
 
@@ -213,7 +239,7 @@ fn comparison(account: &Account) -> Value {
             let values = |key: &str| {
                 summaries
                     .iter()
-                    .map(|r| (r["name"].as_str().unwrap_or("").to_owned(), r[key].clone()))
+                    .map(|r| (r["id"].as_str().unwrap_or("").to_owned(), r[key].clone()))
                     .collect::<Map<_, _>>()
             };
             let waits = values("clean_cycle_wait_time_minutes");
@@ -250,7 +276,7 @@ pub async fn troubleshooting(robot: &mut Robot, session: &Session) -> Value {
         report["recent_activity"] = robot
             .execute(session, "get_activity_history", &json!({"limit":50}))
             .await
-            .unwrap_or_else(|_| json!([]));
+            .unwrap_or_else(|e| json!({"error": message(&e)}));
     }
     if matches!(robot.family, Family::LitterRobot4 | Family::LitterRobot5) {
         let state = robot.status();
@@ -262,125 +288,14 @@ pub async fn troubleshooting(robot: &mut Robot, session: &Session) -> Value {
         report["firmware_details"] = robot
             .execute(session, "get_firmware_details", &json!({}))
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|e| json!({"error":message(&e)}));
     }
     report
-}
-
-/// The API exposes times either as ISO datetimes or local wall-clock times.
-fn sleep_time(state: &Value) -> Option<&str> {
-    let time = state["sleep_mode_start_time"].as_str()?;
-    let clock = time.rsplit_once('T').map_or(time, |(_, clock)| clock);
-    clock
-        .get(..5)
-        .filter(|v| chrono::NaiveTime::parse_from_str(v, "%H:%M").is_ok())
-}
-
-pub async fn sync(account: &mut Account, source: &str) -> Outcome {
-    let idx = resolve(account, source)?;
-    let source_robot = &account.robots[idx];
-    let family = source_robot.family;
-    let source_name = source_robot.name().to_owned();
-    if family == Family::FeederRobot {
-        return Err(format!("'{source_name}' is not a Litter-Robot."));
-    }
-    let source = source_robot.status();
-    let mut targets = Vec::new();
-    let mut skipped = Vec::new();
-    for (index, robot) in account.robots.iter_mut().enumerate() {
-        if index == idx || robot.family != family {
-            continue;
-        }
-        let target = robot.status();
-        let mut changes = Vec::new();
-        let settings = [
-            (
-                "wait_time",
-                "clean_cycle_wait_time_minutes",
-                "set_wait_time",
-                "minutes",
-            ),
-            (
-                "night_light",
-                "night_light_mode_enabled",
-                "set_night_light",
-                "enabled",
-            ),
-            (
-                "panel_lock",
-                "panel_lock_enabled",
-                "set_panel_lockout",
-                "enabled",
-            ),
-            (
-                "sleep_mode",
-                "sleep_mode_enabled",
-                "set_sleep_mode",
-                "enabled",
-            ),
-            (
-                "night_light_brightness",
-                "night_light_brightness",
-                "set_night_light_brightness",
-                "brightness",
-            ),
-            (
-                "night_light_mode",
-                "night_light_mode",
-                "set_night_light_mode",
-                "mode",
-            ),
-        ];
-        for (label, field, operation, arg) in settings {
-            if matches!(label, "night_light_mode" | "night_light_brightness")
-                && family != Family::LitterRobot4
-            {
-                continue;
-            }
-            let (old, new) = (&target[field], &source[field]);
-            let sleep_time_changed = operation == "set_sleep_mode"
-                && new == true
-                && sleep_time(&source) != sleep_time(&target);
-            if new.is_null() || (old == new && !sleep_time_changed) {
-                continue;
-            }
-            let mut arguments = json!({(arg):new});
-            if operation == "set_sleep_mode" && new == true {
-                let Some(start) = sleep_time(&source) else {
-                    skipped.push(json!({"target":robot.name(),"skipped":"sleep_mode start time unavailable"}));
-                    continue;
-                };
-                arguments["start_time"] = json!(start);
-            }
-            let result = robot.execute(&account.session, operation, &arguments).await;
-            match result {
-                Err(Error::Unsupported(_)) if operation == "set_sleep_mode" => {
-                    skipped.push(json!({"target":robot.name(),"skipped":"sleep_mode not supported on this model"}));
-                }
-                Ok(v) if v != false => {
-                    changes.push(if operation == "set_sleep_mode" {
-                        format!(
-                            "{label}: {old} {:?} -> {new} {:?}",
-                            sleep_time(&target),
-                            sleep_time(&source)
-                        )
-                    } else {
-                        format!("{label}: {old} -> {new}")
-                    });
-                }
-                Ok(_) => return Err(format!("Failed to sync '{label}' on '{}'.", robot.name())),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        targets.push(json!({"name":robot.name(),"changes":changes}));
-    }
-    Ok(json!({"source":source_name,"targets":targets,"skipped":skipped}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn fleet_uses_drawer_fill_instead_of_lifetime_cycles() {
         let state = json!({"cycle_capacity":30,"cycle_count":1221,"waste_drawer_level":80.0});
@@ -388,18 +303,58 @@ mod tests {
     }
 
     #[test]
-    fn only_online_ready_robots_are_cleaned() {
-        assert_eq!(
-            clean_skip(&json!({"is_online":true,"status":"Ready"})),
-            None
+    fn feeder_faults_and_missing_levels_are_not_healthy() {
+        let mut r = Robot::new(
+            Family::FeederRobot,
+            json!({"serial":"A","id":1,"state":{"info":{"online":false}}}),
+        )
+        .unwrap();
+        assert_eq!(health(&r), "needs_attention");
+        r.data["state"]["info"] =
+            json!({"online":true,"power":true,"motorJammed":false,"chuteFull":false});
+        assert_eq!(health(&r), "unknown");
+        r.data["state"]["info"]["level"] = json!(5);
+        assert_eq!(health(&r), "healthy");
+        r.data["state"]["info"]["motorJammed"] = json!(true);
+        assert_eq!(health(&r), "needs_attention");
+    }
+
+    #[test]
+    fn coverage_counts_known_visits_only() {
+        let mut counts = BTreeMap::from([("123".into(), 0)]);
+        let unassigned = assign_visits(
+            &[
+                json!({"action":"PET_VISIT","pet_id":"123"}),
+                json!({"action":"PET_VISIT"}),
+                json!({"action":"cleaning","pet_id":"123"}),
+            ],
+            &mut counts,
         );
-        assert_eq!(
-            clean_skip(&json!({"is_online":false,"status":"Ready"})),
-            Some("offline")
+        assert_eq!(unassigned, 1);
+        assert_eq!(counts["123"], 1);
+    }
+
+    #[tokio::test]
+    async fn unavailable_insights_are_never_reported_as_zero_usage() {
+        let mut account = Account::new(Session::new(None).unwrap());
+        account.robots.push(
+            Robot::new(
+                Family::LitterRobot5,
+                json!({"serial":"fixture","type":"LR5"}),
+            )
+            .unwrap(),
         );
-        assert_eq!(
-            clean_skip(&json!({"is_online":true,"status":"Cat Detected"})),
-            Some("cat detected")
-        );
+        let forecasts = report(&mut account, "maintenance_forecast", json!({}))
+            .await
+            .unwrap();
+        assert!(forecasts["forecasts"][0]["avg_cycles_per_day"].is_null());
+        assert!(forecasts["forecasts"][0]["estimated_days_remaining"].is_null());
+        assert!(forecasts["forecasts"][0]["error"].is_string());
+        let digest = report(&mut account, "household_digest", json!({"days":7}))
+            .await
+            .unwrap();
+        assert_eq!(digest["partial"], true);
+        assert!(digest["total_cycles"].is_null());
+        assert!(digest["robots"][0]["cycles"].is_null());
     }
 }

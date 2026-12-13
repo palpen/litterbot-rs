@@ -75,7 +75,7 @@ pub(crate) fn tokens(delta: i64) -> Tokens {
 }
 pub(crate) async fn mock(tokens: Option<Tokens>) -> (TcpListener, Session) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut session = Session::new(tokens).unwrap();
+    let mut session = Session::new_mock(tokens).unwrap();
     session.test_origin = Some(
         format!("http://{}/", listener.local_addr().unwrap())
             .parse()
@@ -358,4 +358,422 @@ async fn graphql_subscriptions_authenticate_and_route_multiple_devices() {
         sub.close().await;
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn saved_identity_is_private_until_verified_with_pinned_keys() {
+    // Only the public key and synthetic signature are stored in the fixture.
+    let fixture: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/test-signature.json")).unwrap();
+    for valid in [true, false] {
+        let mut imported = tokens(3600);
+        imported.id_token = fixture["token"].as_str().unwrap().into();
+        if !valid {
+            let start = imported.id_token.rfind('.').unwrap() + 1;
+            let replacement = if imported.id_token.as_bytes()[start] == b'X' {
+                "Y"
+            } else {
+                "X"
+            };
+            imported
+                .id_token
+                .replace_range(start..start + 1, replacement);
+        }
+        let (listener, routing) = mock(None).await;
+        let mut session = Session::new(Some(imported)).unwrap();
+        session.test_origin = routing.test_origin;
+        assert!(session.user_id().is_err());
+        assert!(session.subscribe_tokens().borrow().is_none());
+        let public_keys = fixture["keys"].clone();
+        let server = tokio::spawn(async move {
+            exchange(&listener, |r| {
+                assert_eq!(r.method, "GET");
+                assert_eq!(r.path, "/us-east-1_rjhNnZVAm/.well-known/jwks.json");
+                assert!(!r.headers.contains_key("authorization"));
+                (200, json!({"keys":public_keys}))
+            })
+            .await;
+        });
+        assert_eq!(session.id_token().await.is_ok(), valid);
+        if valid {
+            assert_eq!(session.user_id().unwrap(), "example");
+            assert!(session.id_token().await.is_ok());
+        } else {
+            assert!(session.tokens().is_none());
+            assert!(session.user_id().is_err());
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn untrusted_urls_and_unsigned_imports_fail_before_authentication() {
+    let mut unsigned = tokens(3600);
+    unsigned.refresh_token = None;
+    let session = Session::new(Some(unsigned)).unwrap();
+    for url in [
+        "http://lr4.iothings.site/graphql",
+        "https://lr4.iothings.site:8443/",
+        "https://lr4.iothings.site.example.org/",
+        "https://other@lr4.iothings.site/",
+        "https://example.org/",
+        "https://lr4.iothings.site/#fragment",
+    ] {
+        assert!(matches!(
+            session.request("GET", url, None, &[]).await,
+            Err(crate::Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        session.id_token().await,
+        Err(crate::Error::Auth(_))
+    ));
+    assert!(session.user_id().is_err());
+}
+
+#[tokio::test]
+async fn safe_reads_refresh_once_and_never_echo_remote_details() {
+    for (method, body) in [
+        ("GET", None),
+        ("POST", Some(json!({"query":"query GetRobots { robots }"}))),
+    ] {
+        let (listener, session) = mock(Some(tokens(900))).await;
+        let server = tokio::spawn(async move {
+            let fresh = jwt(3600);
+            exchange(&listener, |_| {
+                (401, json!({"message":"private provider error"}))
+            })
+            .await;
+            exchange(&listener, |r| {
+                assert_eq!(r.json["AuthFlow"], "REFRESH_TOKEN_AUTH");
+                (
+                    200,
+                    json!({"AuthenticationResult":{"IdToken":fresh,"AccessToken":"new"}}),
+                )
+            })
+            .await;
+            exchange(&listener, |r| {
+                assert_eq!(r.method, method);
+                assert_eq!(r.headers["authorization"], format!("Bearer {fresh}"));
+                (401, json!({"message":"private provider error"}))
+            })
+            .await;
+        });
+        let err = session
+            .request(
+                method,
+                "https://lr4.iothings.site/graphql?x=sensitive",
+                body.as_ref(),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Auth(_)));
+        assert!(!format!("{err:?}").contains("private"));
+        assert!(!err.to_string().contains("sensitive"));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn denied_writes_redirects_and_cloud_errors_cannot_be_replayed_or_leaked() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for (method, status) in [
+            ("POST", 401),
+            ("PATCH", 401),
+            ("GET", 302),
+            ("GET", 500),
+            ("POST", 200),
+        ] {
+            exchange(&listener, |r| {
+                assert_eq!(r.method, method);
+                assert_eq!(r.path, "/graphql");
+                (
+                    status,
+                    json!({"errors":[{"message":"sensitive"}],"developerMessage":"sensitive"}),
+                )
+            })
+            .await;
+        }
+    });
+    for (method, expected) in [
+        ("POST", 401),
+        ("PATCH", 401),
+        ("GET", 302),
+        ("GET", 500),
+        ("POST", 200),
+    ] {
+        let result = session
+            .request(
+                method,
+                "https://lr4.iothings.site/graphql",
+                Some(&json!({"query":"mutation Save { save }"})),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(!format!("{result:?}").contains("sensitive"));
+        match result {
+            crate::Error::Auth(_) => assert_eq!(expected, 401),
+            crate::Error::Status(code) => assert_eq!(code.as_u16(), expected),
+            crate::Error::Protocol(_) => assert_eq!(expected, 200),
+            _ => panic!("unexpected error"),
+        }
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn refresh_cannot_change_accounts() {
+    let (listener, session) = mock(Some(tokens(-30))).await;
+    let server = tokio::spawn(async move {
+        let p = json!({"mid":"other","exp":Utc::now().timestamp()+7200});
+        let changed = format!("e30.{}.test", URL_SAFE_NO_PAD.encode(p.to_string()));
+        exchange(&listener, |_| {
+            (
+                200,
+                json!({"AuthenticationResult":{"IdToken":changed,"AccessToken":"new"}}),
+            )
+        })
+        .await;
+    });
+    assert!(session.id_token().await.is_err());
+    assert_eq!(session.user_id().unwrap(), "user");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pet_inventory_is_minimal_atomic_and_authoritative() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for pets in [json!([{"petId":"1","name":"Cat"}]), Value::Null, json!([])] {
+            exchange(&listener, |r| {
+                let query = r.json["query"].as_str().unwrap();
+                assert!(!query.contains("healthConcerns") && !query.contains("weightHistory"));
+                (200, json!({"data":{"getPetsByUser":pets}}))
+            })
+            .await;
+        }
+    });
+    let mut account = Account::new(session);
+    account.load_pet_summaries().await.unwrap();
+    assert_eq!(account.pets.len(), 1);
+    assert!(account.load_pet_summaries().await.is_err());
+    assert_eq!(account.pets.len(), 1);
+    account.load_pet_summaries().await.unwrap();
+    assert!(account.pets.is_empty());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn full_discovery_replaces_missing_fields_and_retries_failed_families() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for (status, rows) in [
+            (200, json!([{"serial":"S","state":{"isOnline":true}}])),
+            (503, Value::Null),
+            (200, json!([{"serial":"S","name":"Fresh"}])),
+        ] {
+            exchange(&listener, |_| (status, rows)).await;
+        }
+    });
+    let mut account = Account::new(session);
+    let selected = &[Family::LitterRobot5];
+    account.load_families(selected).await.unwrap();
+    assert!(account.load_families(selected).await.is_err());
+    assert_eq!(account.discovery_errors.len(), 1);
+    assert!(account.robots[0].is_online());
+    account.load_families(selected).await.unwrap();
+    assert!(account.discovery_errors.is_empty());
+    assert_eq!(account.robots[0].name(), "Fresh");
+    assert!(!account.robots[0].is_online());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_or_failed_operations_are_reported_and_resubscribed() {
+    use std::time::Duration;
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let mut account = Account::new(session);
+    account.robots.push(
+        Robot::new(
+            Family::LitterRobot3,
+            json!({"litterRobotSerial":"S","litterRobotId":"id"}),
+        )
+        .unwrap(),
+    );
+    let server = tokio::spawn(async move {
+        for msg in [
+            json!({"type":"complete"}),
+            json!({"type":"data","payload":{"errors":[{"message":"private"}]}}),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws.send(Message::text(msg.to_string())).await.unwrap();
+            // No close frame. The client must end this socket itself.
+            let _ = ws.next().await;
+        }
+    });
+    let mut sub = account.subscribe();
+    for _ in 0..2 {
+        let err = tokio::time::timeout(Duration::from_secs(4), sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("subscription ended"));
+        assert!(!err.to_string().contains("private"));
+    }
+    sub.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_body_rejects_oversized_declared_and_streamed_data() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for declared in [true, false] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            if declared {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let block = vec![b' '; 65536];
+                for _ in 0..128 {
+                    socket.write_all(&block).await.unwrap();
+                }
+                socket.write_all(b"1").await.unwrap();
+            }
+        }
+    });
+    for _ in 0..2 {
+        let error = session
+            .request("GET", "https://lr4.iothings.site/graphql", None, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Protocol(_)));
+        assert!(error.to_string().contains("8 MiB"));
+    }
+    server.await.unwrap();
+}
+
+#[test]
+fn transport_diagnostics_are_bounded_and_credentials_are_redacted() {
+    assert!(log::STATIC_MAX_LEVEL < log::LevelFilter::Trace);
+    assert_eq!(
+        crate::session::ws_config().max_message_size,
+        Some(2 * 1024 * 1024)
+    );
+    assert_eq!(format!("{:?}", tokens(3600)), "Tokens([redacted])");
+}
+
+#[tokio::test]
+async fn rediscovery_preserves_verification_time_only_for_the_same_camera() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for device in ["A", "A", "B"] {
+            exchange(&listener, |_| {
+                (
+                    200,
+                    json!([{"serial":"s","type":"LR5_PRO",
+                "cameraMetadata":{"deviceId":device},"soundSettings":{"cameraAudioEnabled":true}}]),
+                )
+            })
+            .await;
+        }
+    });
+    let selected = &[Family::LitterRobot5];
+    let mut account = Account::new(session);
+    account.load_families(selected).await.unwrap();
+    let initial = &mut account.robots[0].data;
+    initial["cameraAudioEnabled"] = json!(false);
+    initial["cameraAudioPending"] = json!(true);
+    initial["cameraAudioVerifiedAt"] = json!("2026-12-12T10:00:00Z");
+    account.load_families(selected).await.unwrap();
+    let same = account.robots[0].status();
+    assert!(same["camera_audio_enabled"].is_null());
+    assert_eq!(same["camera_audio_pending"], true);
+    assert_eq!(same["camera_audio_verified_at"], "2026-12-12T10:00:00Z");
+    account.load_families(selected).await.unwrap();
+    let swapped = account.robots[0].status();
+    assert!(swapped["camera_audio_verified_at"].is_null());
+    assert!(swapped["camera_audio_pending"].is_null());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_semantic_acknowledgements_do_not_claim_success() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for body in [
+            json!(false),
+            json!({"success":false}),
+            json!({"error":"secret"}),
+        ] {
+            exchange(&listener, |_| (200, body)).await;
+        }
+    });
+    for _ in 0..3 {
+        let err = session
+            .request(
+                "POST",
+                "https://ub.prod.iothings.site/robots/example/commands",
+                None,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Protocol(_)));
+        assert!(!err.to_string().contains("secret"));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn one_refresh_retries_the_read_with_the_new_identity_token() {
+    let (listener, session) = mock(Some(tokens(500))).await;
+    let server = tokio::spawn(async move {
+        let renewed = jwt(3600);
+        exchange(&listener, |_| (401, Value::Null)).await;
+        exchange(&listener, |r| {
+            assert_eq!(r.json["AuthFlow"], "REFRESH_TOKEN_AUTH");
+            (
+                200,
+                json!({"AuthenticationResult":{"IdToken":renewed,"AccessToken":"new"}}),
+            )
+        })
+        .await;
+        exchange(&listener, |r| {
+            assert_eq!(r.headers["authorization"], format!("Bearer {renewed}"));
+            (200, json!({"online":true}))
+        })
+        .await;
+    });
+    let result = session
+        .request(
+            "GET",
+            "https://ub.prod.iothings.site/robots/example",
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["online"], true);
+    server.await.unwrap();
 }

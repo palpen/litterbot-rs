@@ -4,7 +4,12 @@ use super::*;
 use chrono::{SecondsFormat, Timelike};
 
 impl Robot {
-    async fn lr4_command(&self, s: &Session, command: &str, value: Option<Value>) -> Result<()> {
+    pub(super) async fn lr4_command(
+        &self,
+        s: &Session,
+        command: &str,
+        value: Option<Value>,
+    ) -> Result<()> {
         let mut vars = json!({"serial":self.serial(),"command":command});
         if let Some(v) = value {
             vars["value"] = json!(v.to_string());
@@ -17,8 +22,12 @@ impl Robot {
             "sendLitterRobot4Command",
         )
         .await?;
-        if let Some(message) = result.as_str().filter(|v| v.contains("Error")) {
-            return Err(Error::Invalid(message.into()));
+        let message = result.as_str().unwrap_or_default().trim();
+        if !matches!(message, "sent" | "ok")
+            && !(message.starts_with(&format!("command \"{command} ("))
+                && message.ends_with(")\" sent"))
+        {
+            return Err(Error::Protocol("Unconfirmed LR4 command".into()));
         }
         Ok(())
     }
@@ -98,12 +107,7 @@ impl Robot {
             }
             "set_sleep_mode" => {
                 let schedule = schedule::schedule_update(self, args)?;
-                let days=schedule::DAYS.iter().map(|name|{
-                    let d=&schedule[*name];json!({"sleepMinutes":d["sleepTime"],"wakeMinutes":d["wakeTime"],"enabled":d["isEnabled"]})
-                }).collect::<Vec<_>>();
-                self.lr4_command(s, "setSleepWakeTimes", Some(json!({"days":days})))
-                    .await?;
-                self.update(json!({"weekdaySleepModeEnabled":schedule}))?;
+                self.write_sleep_schedule(s, schedule).await?;
                 return Ok(json!(true));
             }
             "toggle_hopper" => {

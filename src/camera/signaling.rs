@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{collections::VecDeque, time::Duration};
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle, time};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
@@ -91,10 +91,13 @@ async fn open(session: &CameraSession) -> Result<Socket> {
             .expect("version"),
     );
     // The URL includes a session token. Keep transport errors free of URLs.
-    let (socket, _) = time::timeout(ANSWER_TIMEOUT, connect_async(request))
-        .await
-        .map_err(|_| Error::Protocol("Camera signaling connection timed out".into()))?
-        .map_err(|_| Error::Protocol("Camera signaling connection failed".into()))?;
+    let (socket, _) = time::timeout(
+        ANSWER_TIMEOUT,
+        connect_async_with_config(request, Some(crate::session::ws_config()), false),
+    )
+    .await
+    .map_err(|_| Error::Protocol("Camera signaling connection timed out".into()))?
+    .map_err(|_| Error::Protocol("Camera signaling connection failed".into()))?;
     Ok(socket)
 }
 
@@ -365,9 +368,7 @@ mod tests {
         use tokio_tungstenite::accept_async;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let session = CameraSession::from_response(
-            json!({"signalingURL":format!("ws://{addr}"),"sessionToken":"token"}),
-        );
+        let session = CameraSession::local_test_session(addr);
         let (closed, wait_for_close) = tokio::sync::oneshot::channel();
         let camera = tokio::spawn(async move {
             let mut ws = accept_async(listener.accept().await.unwrap().0)

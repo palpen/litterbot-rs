@@ -5,6 +5,7 @@ mod lr3;
 mod lr4;
 mod lr5;
 mod queries;
+mod readiness;
 mod schedule;
 mod status;
 
@@ -47,7 +48,7 @@ impl Robot {
             firmware_cache: None,
         };
         robot.update(data)?;
-        if robot.serial().is_empty() {
+        if robot.serial().trim().is_empty() {
             return Err(Error::Invalid(
                 "Robot data is missing its serial number".into(),
             ));
@@ -63,14 +64,20 @@ impl Robot {
         };
         self.data[key].as_str().unwrap_or_default()
     }
-    pub fn id(&self) -> String {
-        let key = match self.family {
+    fn id_key(&self) -> &'static str {
+        match self.family {
             Family::LitterRobot3 => "litterRobotId",
             Family::LitterRobot4 => "unitId",
             Family::LitterRobot5 => "serial",
             Family::FeederRobot => "id",
-        };
-        display(&self.data[key])
+        }
+    }
+    pub fn id(&self) -> String {
+        match &self.data[self.id_key()] {
+            Value::String(id) => id.clone(),
+            Value::Number(id) if id.is_u64() => id.to_string(),
+            _ => String::new(),
+        }
     }
     pub fn name(&self) -> &str {
         let key = if self.family == Family::LitterRobot3 {
@@ -112,15 +119,59 @@ impl Robot {
         } else {
             "serial"
         };
-        if !self.serial().is_empty() && fields.get(serial_key).is_some_and(|v| v != self.serial()) {
+        let id_key = self.id_key();
+        let foreign_id = self.data.get(id_key).is_some_and(|id| {
+            fields
+                .get(id_key)
+                .is_some_and(|updated| display(updated) != display(id))
+        });
+        let foreign_state = self.family == Family::LitterRobot5
+            && fields
+                .get("state")
+                .and_then(|s| s.get("serial"))
+                .is_some_and(|serial| {
+                    serial != fields.get(serial_key).unwrap_or(&self.data[serial_key])
+                });
+        if foreign_id
+            || foreign_state
+            || (!self.serial().is_empty()
+                && fields.get(serial_key).is_some_and(|v| v != self.serial()))
+        {
             return Err(Error::Protocol(
                 "Update belongs to a different robot".into(),
             ));
         }
+        let mut fields = fields;
         let target = self
             .data
             .as_object_mut()
             .ok_or_else(|| Error::Invalid("Expected a robot object".into()))?;
+        if self.family == Family::LitterRobot5 {
+            // These fields are populated only by the dedicated camera API.
+            for key in [
+                "cameraAudioEnabled",
+                "cameraAudioVerifiedAt",
+                "cameraAudioPending",
+            ] {
+                fields.remove(key);
+            }
+            if fields.get("cameraMetadata").is_some_and(|metadata| {
+                target
+                    .get("cameraMetadata")
+                    .is_some_and(|old| old["deviceId"] != metadata["deviceId"])
+            }) {
+                // A replacement camera must not inherit the previous device's state.
+                target.remove("cameraAudioPending");
+                target.remove("cameraAudioVerifiedAt");
+                target.insert("cameraAudioEnabled".into(), Value::Null);
+            } else if fields.contains_key("soundSettings")
+                && target.contains_key("cameraAudioEnabled")
+            {
+                // A later summary is not confirmation of the requested mute state.
+                // Keep the time of the last dedicated readback for diagnostics.
+                target.insert("cameraAudioEnabled".into(), Value::Null);
+            }
+        }
         target.extend(fields);
         match self.family {
             Family::LitterRobot3 => {
@@ -182,6 +233,7 @@ impl Robot {
         args: &Value,
     ) -> Result<Value> {
         match operation {
+            "start_cleaning" => self.check_cleaning(session).await?,
             "get_robot_status" => return Ok(self.status()),
             "refresh" => {
                 self.refresh(session).await?;
@@ -210,10 +262,15 @@ fn number(v: &Value) -> f64 {
         .unwrap_or_default()
 }
 fn flag(v: &Value) -> bool {
+    boolean(v) == Some(true)
+}
+fn boolean(v: &Value) -> Option<bool> {
     match v {
-        Value::String(s) => !matches!(s.as_str(), "" | "0" | "false"),
-        Value::Number(_) => number(v) != 0.0,
-        _ => v.as_bool().unwrap_or(false),
+        Value::String(s) if s == "1" || s.eq_ignore_ascii_case("true") => Some(true),
+        Value::String(s) if s == "0" || s.eq_ignore_ascii_case("false") => Some(false),
+        Value::Number(n) if n.as_i64() == Some(1) => Some(true),
+        Value::Number(n) if n.as_i64() == Some(0) => Some(false),
+        _ => v.as_bool(),
     }
 }
 fn display(v: &Value) -> String {

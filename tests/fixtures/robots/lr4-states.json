@@ -26,5 +26,5 @@
   [{"displayCode": "DC_MTR_FAULT_PINCH", "robotCycleState": "CYCLE_STATE_CAT_DETECT"}, "Pinch Detect"],
   [{"displayCode": "DC_MTR_FAULT_PINCH", "isOnline": false}, "Offline"],
   [{"displayCode": "DC_MTR_FAULT_PINCH", "unitPowerStatus": "OFF"}, "Off"],
-  [{"displayCode": "DC_MODE_IDLE", "globeMotorFaultStatus": "FAULT_TIMEOUT"}, "Ready"]
+  [{"displayCode": "DC_MODE_IDLE", "globeMotorFaultStatus": "FAULT_TIMEOUT"}, "Motor Fault"]
 ]

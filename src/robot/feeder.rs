@@ -15,7 +15,11 @@ const COMMAND_KEY: &str = "w2tPFbjlP13GUmb8dMjUL5B2YyPVD3pJ7Ey6fz8v";
 const NO_SKIP: &str = "0000-01-01T00:00:00.000";
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-fn next_occurrence(meal: &Value, now: DateTime<Tz>) -> Option<DateTime<Tz>> {
+fn next_occurrence(
+    meal: &Value,
+    now: DateTime<Tz>,
+    skip: Option<NaiveDate>,
+) -> Option<DateTime<Tz>> {
     let hour = u32::try_from(integer(&meal["hour"])?).ok()?;
     let minute = u32::try_from(integer(&meal["minute"])?).ok()?;
     let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
@@ -29,7 +33,11 @@ fn next_occurrence(meal: &Value, now: DateTime<Tz>) -> Option<DateTime<Tz>> {
             if ahead == 0 && time <= now.time() {
                 ahead = 7;
             }
-            let local = (now.date_naive() + Duration::days(ahead as i64)).and_time(time);
+            let mut date = now.date_naive() + Duration::days(ahead as i64);
+            if skip == Some(date) {
+                date += Duration::days(7);
+            }
+            let local = date.and_time(time);
             let zone = now.timezone();
             if let Some(t) = zone.from_local_datetime(&local).earliest() {
                 return Some(t);
@@ -77,6 +85,9 @@ impl Robot {
             .get("active_schedule")
             .filter(|schedule| schedule.is_object())
     }
+    /// Sum only the records in the existing snapshot. Discovery normally
+    /// contains at most one day. For a complete window, use
+    /// [Self::fetch_food_dispensed_since] instead.
     pub fn get_food_dispensed_since(&self, start: DateTime<Utc>) -> f64 {
         ["feeding_meal", "feeding_snack"]
             .iter()
@@ -86,6 +97,82 @@ impl Robot {
             .map(|row| number(&row["amount"]) * row.get("meal_total_portions").map_or(1.0, number))
             .sum()
     }
+    /// Request dispensed meals and snacks directly for up to seven days.
+    pub async fn fetch_food_dispensed_since(
+        &self,
+        session: &Session,
+        start: DateTime<Utc>,
+    ) -> Result<f64> {
+        self.fetch_food_interval(session, start, Utc::now()).await
+    }
+
+    async fn fetch_food_interval(
+        &self,
+        session: &Session,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<f64> {
+        if self.family != Family::FeederRobot {
+            return Err(self.unsupported("get_food_dispensed"));
+        }
+        if start >= end || end - start > Duration::days(7) {
+            return Err(Error::Invalid(
+                "Feeding history must cover a positive interval of at most seven days".into(),
+            ));
+        }
+        let id = integer(&self.data["id"]).ok_or_else(|| unsupported_response("feeder id"))?;
+        let filter = format!(
+            r#"(where: {{status: {{_eq: dispensed}}, timestamp: {{_gte: "{}", _lte: "{}"}}}})"#,
+            start.to_rfc3339(),
+            end.to_rfc3339()
+        );
+        let query = format!(
+            "query FeederHistory($id: Int!) {{ feeder_unit_by_pk(id: $id) {{
+                serial
+                feeding_meal{filter} {{ timestamp amount meal_total_portions }}
+                feeding_snack{filter} {{ timestamp amount }}
+            }} }}"
+        );
+        let data = api::graphql(
+            session,
+            FEEDER,
+            &query,
+            json!({"id":id}),
+            "feeder_unit_by_pk",
+        )
+        .await?;
+        if data["serial"] != self.serial() {
+            return Err(unsupported_response("feeder history identity"));
+        }
+        let invalid = || unsupported_response("feeding history");
+        let mut total = 0.0;
+        for key in ["feeding_meal", "feeding_snack"] {
+            for row in data[key].as_array().ok_or_else(invalid)? {
+                let at = api::timestamp(&row["timestamp"]).ok_or_else(invalid)?;
+                if !(start..=end).contains(&at) {
+                    continue;
+                }
+                let amount = row["amount"]
+                    .as_f64()
+                    .or_else(|| row["amount"].as_str()?.parse().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(invalid)?;
+                let portions = if key == "feeding_meal" {
+                    integer(&row["meal_total_portions"])
+                        .filter(|n| *n > 0)
+                        .ok_or_else(invalid)?
+                } else {
+                    1
+                };
+                total += amount * portions as f64;
+                if !total.is_finite() {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(total)
+    }
+
     fn feeder_zone(&self) -> Option<Tz> {
         self.timezone()?.parse().ok()
     }
@@ -97,11 +184,8 @@ impl Robot {
         self.active_schedule()?["meals"]
             .as_array()?
             .iter()
-            .filter(|meal| {
-                !flag(&meal["paused"])
-                    && !skip_date(meal).is_some_and(|date| date >= local.date_naive())
-            })
-            .filter_map(|meal| next_occurrence(meal, local))
+            .filter(|meal| boolean(&meal["paused"]) == Some(false))
+            .filter_map(|meal| next_occurrence(meal, local, skip_date(meal)))
             .min()
     }
 
@@ -179,8 +263,7 @@ impl Robot {
         let food_level = integer(&info["level"])
             .and_then(|n| usize::try_from(n).ok())
             .and_then(|i| levels.get(i))
-            .copied()
-            .unwrap_or_default();
+            .copied();
         let meal = last_portion(self.data["feeding_meal"].get(0), false);
         let snack = last_portion(self.data["feeding_snack"].get(0), true);
         let last = match (&meal, &snack) {
@@ -193,6 +276,8 @@ impl Robot {
             result,
             json!({
                 "food_level": food_level,
+                "motor_jammed": boolean(&info["motorJammed"]),
+                "chute_full": boolean(&info["chuteFull"]),
                 "gravity_mode_enabled": flag(&info["gravity"]),
                 "is_onboarded": self.is_onboarded(),
                 "last_feeding": last,
@@ -238,19 +323,23 @@ impl Robot {
         match op {
             "get_food_dispensed" => {
                 let hours = positive_arg(args, "hours", 24)?;
-                let start = Duration::try_hours(hours)
-                    .and_then(|duration| Utc::now().checked_sub_signed(duration))
-                    .ok_or_else(|| {
-                        Error::Invalid("hours is outside the supported date range".into())
-                    })?;
+                if hours > 168 {
+                    return Err(Error::Invalid("hours must be between 1 and 168".into()));
+                }
+                let end = Utc::now();
+                let start = end - Duration::hours(hours);
+                let cups = self.fetch_food_interval(session, start, end).await?;
                 Ok(
-                    json!({"robot":self.name(),"cups_dispensed":self.get_food_dispensed_since(start),"hours":hours}),
+                    json!({"robot":self.name(),"cups_dispensed":cups,"hours":hours,
+                        "coverage_start":start,"coverage_end":end}),
                 )
             }
             "get_food_dispensed_since" => {
                 let start = api::timestamp(&args["start"])
                     .ok_or_else(|| Error::Invalid("Expected an ISO timestamp in start".into()))?;
-                Ok(json!(self.get_food_dispensed_since(start)))
+                Ok(json!(
+                    self.fetch_food_dispensed_since(session, start).await?
+                ))
             }
             "give_snack" => {
                 self.feeder_command(session, "giveSnack", true).await?;
@@ -365,9 +454,11 @@ impl Robot {
                         .feeder_zone()
                         .ok_or_else(|| Error::Invalid("Invalid feeder timezone".into()))?;
                     json!(
-                        next_occurrence(meal, Utc::now().with_timezone(&zone))
+                        next_occurrence(meal, Utc::now().with_timezone(&zone), None)
                             .map(|t| t.format("%Y-%m-%dT00:00:00.000").to_string())
-                            .unwrap_or_else(|| NO_SKIP.to_owned())
+                            .ok_or_else(|| Error::Invalid(
+                                "Meal has no scheduled occurrence".into()
+                            ))?
                     )
                 } else {
                     json!(NO_SKIP)
@@ -391,6 +482,87 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/robots/feeder.json")).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn one_skipped_occurrence_does_not_hide_the_recurrence() {
+        let mut robot = feeder();
+        let lunch = robot.data["state"]["active_schedule"]["meals"][1].clone();
+        robot.data["state"]["active_schedule"]["meals"] = json!([lunch]);
+        let now = "2022-07-21T16:00:00Z".parse().unwrap();
+        assert_eq!(
+            robot.next_feeding_at(now).unwrap().to_rfc3339(),
+            "2022-07-22T12:00:00-06:00"
+        );
+        // A skip tomorrow must not cancel today's meal.
+        robot.data["state"]["active_schedule"]["meals"][0]["skip"] =
+            json!("2022-07-22T00:00:00.000");
+        assert_eq!(
+            robot.next_feeding_at(now).unwrap().to_rfc3339(),
+            "2022-07-21T12:00:00-06:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_fetches_requested_window_and_rejects_incomplete_data() {
+        let (listener, session) = mock(Some(tokens(3600))).await;
+        let mut robot = feeder();
+        // Replace the fixture's cached rows to catch accidental cache reads.
+        robot.data["feeding_meal"] = json!([]);
+        robot.data["feeding_snack"] = json!([]);
+        let server = tokio::spawn(async move {
+            exchange(&listener, |r| {
+                assert_eq!(r.json["variables"]["id"], 1);
+                let query = r.json["query"].as_str().unwrap();
+                assert_eq!(
+                    query.matches("_gte: \"2022-09-01T19:00:00+00:00\"").count(),
+                    2
+                );
+                assert_eq!(
+                    query.matches("_lte: \"2022-09-08T19:00:00+00:00\"").count(),
+                    2
+                );
+                (200, json!({"data":{"feeder_unit_by_pk":feeder().data}}))
+            })
+            .await;
+            exchange(&listener, |_| {
+                (200, json!({"data":{"feeder_unit_by_pk":{"serial":"RF1C000001", "feeding_meal":[]}}}))
+            }).await;
+            exchange(&listener, |_| {
+                (200, json!({"data":{"feeder_unit_by_pk":{"serial":"RF1C000001", "feeding_meal":[], "feeding_snack":[{"timestamp": Utc::now()-Duration::days(3), "amount":0.125}]}}}))
+            }).await;
+        });
+        let end = "2022-09-08T19:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(
+            robot
+                .fetch_food_interval(&session, end - Duration::days(7), end)
+                .await
+                .unwrap(),
+            0.5
+        );
+        assert!(
+            robot
+                .execute(&session, "get_food_dispensed", &json!({"hours":169}))
+                .await
+                .is_err()
+        );
+        assert!(
+            robot
+                .execute(&session, "get_food_dispensed", &json!({}))
+                .await
+                .is_err()
+        );
+        let result = robot
+            .execute(&session, "get_food_dispensed", &json!({"hours":168}))
+            .await
+            .unwrap();
+        assert_eq!(result["cups_dispensed"], 0.125);
+        assert_eq!(
+            api::timestamp(&result["coverage_end"]).unwrap()
+                - api::timestamp(&result["coverage_start"]).unwrap(),
+            Duration::days(7)
+        );
+        server.await.unwrap();
     }
 
     #[test]

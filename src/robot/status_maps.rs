@@ -14,6 +14,7 @@ pub(super) fn status_message(value: &str) -> Option<&'static str> {
         "DPF" => Some("Dump Position Fault"),
         "EC" => Some("Empty Cycle"),
         "HPF" => Some("Home Position Fault"),
+        "MOTOR_FAULT" => Some("Motor Fault"),
         "OFF" => Some("Off"),
         "OFFLINE" => Some("Offline"),
         "OTF" => Some("Over Torque Fault"),

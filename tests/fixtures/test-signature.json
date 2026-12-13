@@ -1,0 +1,14 @@
+{
+  "note": "Offline test public key and signed example. The ephemeral private key was discarded.",
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "local-test",
+      "e": "AQAB",
+      "n": "wrBt_PdYuoyt8bu-E776ZlbNBY0qqbBhUdh7Tu2YUH1gVQl_tfiA3NLmeAQQf56qXd3YEf78m2dF4yY1qJwWV-qsAFEDp3Qm0TFH74OgQ-htS_n0CHSHxJ1xmcZHmYtPU7Pcia_S73eoobrienYNFyxGG4lmXiSvswFCL6vrIlK4zim60_7hWLDcBLlzDmyOUWpg0MXE3EigfLKSQ0eTiq4NWYoWLpc75psNcOpRNZPaeoybrljeK-adybAPxkHDaUltsPcfDFTQ8hP1EjZWRhfuGoOcBtg2tvO3GvyVyc18Fto4prleuBDukijRdV8n27GGQjoYrdwuWWWmvlJ9OQ"
+    }
+  ],
+  "token": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxvY2FsLXRlc3QifQ.eyJtaWQiOiJleGFtcGxlIiwiaXNzIjoiaHR0cHM6Ly9jb2duaXRvLWlkcC51cy1lYXN0LTEuYW1hem9uYXdzLmNvbS91cy1lYXN0LTFfcmpoTm5aVkFtIiwiYXVkIjoiNDU1MnVqZXUzYWljOTBuZjhxbjUzbGV2bW4iLCJleHAiOjQxMDI0NDQ4MDAsInRva2VuX3VzZSI6ImlkIn0.Kvc3k2S_V9lquxxl3Avl45xFy7LdleEOzXbqs2JMhalhlQc6p9euctClohtZEYrc-DavKQ934ivuSbizWmVZgBHfDS5rAXbKt-bDs_JYH_RbvrTSZzHNoiRVh4ebpQYpAjzgjWUtaCZzMuufu3jfxaxZG6dspcx7PJHOQIPwSWu5HfnylW2okGzMXsr3YrKBdjali7HHi5L4tV9lBj4z9qWUOz7ztr-myc2VXmm6BU-eIV4M2t3D1amHdC0u1Cj2Nbe7YhTJ5YZJVesYrE3R82YVfK9HIg4BPOkb8z6eyZUzVwCarpqzjFgN6OW0rQAbes2yJf5UOjaASlJ4m0e3vg"
+}

@@ -45,15 +45,11 @@ pub(super) async fn graphql(
         req["variables"] = variables;
     }
     let mut data = session.request("POST", url, Some(&req), &[]).await?;
-    if let Some(errors) = data["errors"].as_array().filter(|v| !v.is_empty()) {
-        let message = errors
-            .iter()
-            .filter_map(|e| e["message"].as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error::Protocol(format!(
-            "GraphQL request failed: {message}"
-        )));
+    if data
+        .get("errors")
+        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err(Error::Protocol("GraphQL request failed".into()));
     }
     data.get_mut("data")
         .and_then(|d| d.get_mut(field))
@@ -94,7 +90,10 @@ pub async fn discover(session: &Session, family: Family) -> Result<Vec<Value>> {
     let Value::Array(robots) = response else {
         return Err(unsupported_response("robot list"));
     };
-    Ok(robots.into_iter().filter(Value::is_object).collect())
+    if robots.iter().any(|row| !row.is_object()) {
+        return Err(unsupported_response("robot record"));
+    }
+    Ok(robots)
 }
 
 impl Robot {
@@ -186,14 +185,24 @@ pub(super) fn activities(data: &Value, parse: impl Fn(&Value) -> String) -> Resu
     let entries = data
         .as_array()
         .ok_or_else(|| unsupported_response("activity list"))?;
-    let rows = entries.iter().filter_map(|entry| {
-        let time = timestamp(&entry["timestamp"])?;
-        Some(json!({
+    let rows = entries.iter().map(|entry| {
+        let time = timestamp(&entry["timestamp"])
+            .ok_or_else(|| unsupported_response("activity timestamp"))?;
+        let mut activity = json!({
             "timestamp": datetime_str(time).replace('T', " "),
             "action": parse(entry)
-        }))
+        });
+        if entry["type"] == "PET_VISIT" {
+            activity["event_id"] = json!(entry["eventId"].as_str());
+            activity["pet_id"] = json!(
+                entry["petId"]
+                    .as_str()
+                    .or_else(|| entry["petVisit"]["petId"].as_str())
+            );
+        }
+        Ok(activity)
     });
-    Ok(Value::Array(rows.collect()))
+    Ok(Value::Array(rows.collect::<Result<Vec<_>>>()?))
 }
 pub(super) fn insights(data: &Value, key: &str) -> Result<Value> {
     let history = data["cycleHistory"]

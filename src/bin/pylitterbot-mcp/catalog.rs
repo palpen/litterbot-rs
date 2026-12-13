@@ -9,7 +9,7 @@ pub struct Tool {
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "get_robots",
-        description: "List all robots with current status summary.",
+        description: "Rediscover robots and return summaries, per-device freshness and any unavailable families.",
         arguments: &[],
     },
     Tool {
@@ -19,7 +19,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_activity_history",
-        description: "Get the activity log for a Litter-Robot.",
+        description: "Get the activity log, including available event and pet IDs for LR5 visits.",
         arguments: &["robot", "limit"],
     },
     Tool {
@@ -159,17 +159,17 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "clean_all_ready",
-        description: "Start cleaning on all Litter-Robots that are in READY state.",
-        arguments: &[],
+        description: "Preview and request cleaning on selected ready robots. Requires independent approval.",
+        arguments: &["targets"],
     },
     Tool {
         name: "sync_settings",
-        description: "Copy settings from one Litter-Robot to all others of the same model.",
-        arguments: &["source_robot"],
+        description: "Preview and copy compatible settings to selected robots of the same model. Requires independent approval.",
+        arguments: &["source_robot", "targets"],
     },
     Tool {
         name: "pet_usage_report",
-        description: "Generate a per-pet usage report across all robots.",
+        description: "Count identifiable LR5 pet visits in up to 100 recent activities per robot. Includes coverage and gaps.",
         arguments: &[],
     },
     Tool {
@@ -194,13 +194,20 @@ pub static TOOLS: &[Tool] = &[
     },
 ];
 
+fn valid_text(s: &str) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
+}
+
 fn field(tool: &str, key: &str) -> Value {
     match key {
+        "targets" => json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+            "items":{"type":"string","minLength":1,"maxLength":256},
+            "description":"Explicit target IDs or unique robot names. No wildcard."}),
         "robot" | "source_robot" => {
-            json!({"type":"string","description":"Robot name (case-insensitive) or ID."})
+            json!({"type":"string","minLength":1,"maxLength":256,"description":"Exact robot ID (preferred) or unique case-insensitive name."})
         }
         "from_pet" | "to_pet" => {
-            json!({"type":"string","description":"Pet name (case-insensitive) or ID."})
+            json!({"type":"string","minLength":1,"maxLength":256,"description":"Exact pet ID (preferred) or unique case-insensitive name."})
         }
         "enabled" => json!({"type":"boolean","description":"Enable or disable the setting."}),
         "is_removed" => {
@@ -221,9 +228,9 @@ fn field(tool: &str, key: &str) -> Value {
             json!({"type":["string","null"],"default":null,"description":"24-hour local time in HH:MM format. Enabling sleep requires start_time. LR4 and LR5 support wake_time."})
         }
         "limit" => json!({"type":"integer","minimum":1,"maximum":500,"default":100}),
-        "hours" => json!({"type":"integer","minimum":1,"default":24}),
+        "hours" => json!({"type":"integer","minimum":1,"maximum":168,"default":24}),
         "days" => {
-            json!({"type":"integer","minimum":1,"default":if tool == "household_digest" {7} else {30}})
+            json!({"type":"integer","minimum":1,"maximum":365,"default":if tool == "household_digest" {7} else {30}})
         }
         "name" => json!({"type":"string","description":"New robot name."}),
         "event_id" => json!({"type":"string","description":"ID of the visit to reassign."}),
@@ -232,6 +239,26 @@ fn field(tool: &str, key: &str) -> Value {
 }
 
 impl Tool {
+    // New tools fail closed until classified and implemented.
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self.name,
+            "get_robots"
+                | "get_robot_status"
+                | "get_activity_history"
+                | "get_insight"
+                | "get_food_dispensed"
+                | "get_pets"
+                | "get_firmware_details"
+                | "fleet_overview"
+                | "pet_usage_report"
+                | "maintenance_forecast"
+                | "household_digest"
+                | "troubleshooting_report"
+                | "robot_comparison"
+        )
+    }
+
     pub fn descriptor(&self, structured: bool) -> Value {
         let properties: Map<_, _> = self
             .arguments
@@ -244,29 +271,13 @@ impl Tool {
             .filter(|k| properties[**k].get("default").is_none())
             .collect();
         let mut tool = json!({"name":self.name,"description":self.description,
+            "annotations":{"readOnlyHint":self.read_only(),"destructiveHint":!self.read_only(),"openWorldHint":true},
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
         if structured {
-            let output = match self.name {
-                "get_robots" | "get_pets" | "get_activity_history" | "maintenance_forecast" => {
-                    json!({"type":"array","items":{"type":"object"}})
-                }
-                "get_robot_status"
-                | "get_insight"
-                | "get_food_dispensed"
-                | "get_firmware_details"
-                | "fleet_overview"
-                | "clean_all_ready"
-                | "sync_settings"
-                | "pet_usage_report"
-                | "household_digest"
-                | "troubleshooting_report"
-                | "robot_comparison" => json!({"type":"object"}),
-                _ => json!({"type":"string"}),
-            };
-            tool["outputSchema"] = if output["type"] == "object" {
-                output
-            } else {
-                json!({"type":"object","properties":{"result":output},"required":["result"]})
+            tool["outputSchema"] = match self.name {
+                "get_pets" | "get_activity_history" => json!({"type":"object","properties":
+                    {"result":{"type":"array","items":{"type":"object"}}},"required":["result"]}),
+                _ => json!({"type":"object"}),
             };
         }
         tool
@@ -281,7 +292,7 @@ impl Tool {
         };
         for key in args.keys() {
             if !self.arguments.contains(&key.as_str()) {
-                return Err(format!("Unknown argument '{key}'."));
+                return Err("Unknown argument.".into());
             }
         }
         for &key in self.arguments {
@@ -303,11 +314,17 @@ impl Tool {
                 Some("integer") => {
                     value.is_i64() || value.as_u64().is_some_and(|n| i64::try_from(n).is_ok())
                 }
+                Some("array") => value.as_array().is_some_and(|a| {
+                    let mut seen = std::collections::HashSet::new();
+                    (1..=32).contains(&a.len())
+                        && a.iter()
+                            .all(|v| v.as_str().is_some_and(|s| valid_text(s) && seen.insert(s)))
+                }),
                 Some("boolean") => value.is_boolean(),
-                _ => value.is_string(),
+                _ => value.as_str().is_some_and(valid_text),
             };
             if !valid {
-                return Err(format!("Invalid type for '{key}'."));
+                return Err(format!("Invalid type, length or value for '{key}'."));
             }
             if let Some(n) = value.as_i64()
                 && (spec["minimum"].as_i64().is_some_and(|min| n < min)
@@ -318,7 +335,8 @@ impl Tool {
             {
                 let reason = match key {
                     "limit" => "limit must be between 1 and 500.".into(),
-                    "hours" | "days" => format!("{key} must be >= 1."),
+                    "hours" => "hours must be between 1 and 168.".into(),
+                    "days" => "days must be between 1 and 365.".into(),
                     "minutes" => {
                         format!("Invalid wait time {n}. Must be one of: [3, 7, 15, 25, 30]")
                     }
@@ -353,6 +371,7 @@ impl Tool {
         if self.name == "set_sleep_mode" {
             if args["enabled"] == false {
                 args.remove("start_time");
+                args.remove("wake_time");
             }
             if args["enabled"] == true && args.get("start_time").is_none() {
                 return Err("start_time is required when enabling sleep mode.".into());

@@ -47,6 +47,9 @@ impl Robot {
     pub async fn reset_waste_drawer(&mut self, session: &Session) -> Result<bool> {
         self.control(session, "reset_waste_drawer", json!({})).await
     }
+    /// Submit one snack request. True means the cloud accepted the command.
+    /// Check fresh feeding history before considering another request. A network
+    /// error can leave the outcome unknown and is never retried automatically.
     pub async fn give_snack(&mut self, session: &Session) -> Result<bool> {
         self.control(session, "give_snack", json!({})).await
     }

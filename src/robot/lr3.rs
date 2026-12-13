@@ -1,9 +1,40 @@
 use super::api::{LR3, activities, insights, timestamp, url};
 use super::*;
-use chrono::Timelike;
+use chrono::{TimeZone, Timelike};
+use chrono_tz::Tz;
 use reqwest::Url;
 
 impl Robot {
+    pub(super) fn lr3_sleep_timestamp(
+        &self,
+        start: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let timezone = self
+            .timezone()
+            .and_then(|tz| tz.parse::<Tz>().ok())
+            .ok_or_else(|| Error::Invalid("LR3 local time requires an IANA timezone".into()))?;
+        let today = now.with_timezone(&timezone).date_naive();
+        let start = match start {
+            Some(value) => value,
+            None => {
+                let previous = timestamp(&self.data["sleepModeTime"])
+                    .ok_or_else(|| Error::Invalid("Missing LR3 sleep start time".into()))?
+                    .with_timezone(&timezone);
+                i64::from(previous.hour() * 60 + previous.minute())
+            }
+        };
+        let local = today
+            .and_hms_opt((start / 60) as u32, (start % 60) as u32, 0)
+            .ok_or_else(|| Error::Invalid("Invalid LR3 local time".into()))?;
+        timezone
+            .from_local_datetime(&local)
+            .single()
+            .map(|value| value.timestamp())
+            .ok_or_else(|| {
+                Error::Invalid("LR3 sleep time is ambiguous or absent on this date".into())
+            })
+    }
     pub(super) fn lr3_url(&self, s: &Session, subpath: &[&str]) -> Result<Url> {
         let id = self.id();
         let user = s.user_id()?;
@@ -43,20 +74,10 @@ impl Robot {
                         }
                         let enabled = bool_arg(args, "enabled")?;
                         let mut payload = json!({"sleepModeEnable":enabled});
-                        let now = Utc::now();
-                        let start = schedule::minutes(args, "start_time")?.or_else(|| {
-                            enabled.then(|| {
-                                let t = timestamp(&self.data["sleepModeTime"]).unwrap_or(now);
-                                i64::from(t.hour() * 60 + t.minute())
-                            })
-                        });
-                        if let Some(start) = start {
-                            let t = now
-                                .date_naive()
-                                .and_hms_opt((start / 60) as u32, (start % 60) as u32, 0)
-                                .unwrap()
-                                .and_utc();
-                            payload["sleepModeTime"] = json!(t.timestamp());
+                        let start = schedule::minutes(args, "start_time")?;
+                        if enabled || start.is_some() {
+                            payload["sleepModeTime"] =
+                                json!(self.lr3_sleep_timestamp(start, Utc::now())?);
                         }
                         payload
                     }
@@ -67,12 +88,23 @@ impl Robot {
                 let response = s
                     .request("PATCH", self.lr3_url(s, &[])?.as_str(), Some(&payload), &[])
                     .await?;
+                if op == "set_sleep_mode" {
+                    let actual = self.fetch_snapshot(s).await?;
+                    let confirmed = schedule::lr3_enabled(&actual["sleepModeActive"])
+                        == payload["sleepModeEnable"].as_bool()
+                        && (payload["sleepModeTime"].is_null()
+                            || actual["sleepModeTime"] == payload["sleepModeTime"]);
+                    self.update(actual)?;
+                    if !confirmed {
+                        return Err(Error::Protocol(
+                            "Sleep schedule requested but not confirmed".into(),
+                        ));
+                    }
+                    return Ok(json!(true));
+                }
                 self.update(response)?;
                 return Ok(json!(match op {
                     "set_name" => self.name() == args["name"],
-                    "set_sleep_mode" =>
-                        payload["sleepModeTime"].is_null()
-                            || self.data["sleepModeTime"] == payload["sleepModeTime"],
                     _ => self.waste_drawer_level() == 0.0,
                 }));
             }

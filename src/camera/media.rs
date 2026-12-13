@@ -9,6 +9,15 @@ use webrtc::{
     track::track_remote::TrackRemote,
 };
 
+// Cap Rust-side output allocation even if a track switches resolution mid-stream.
+fn rgb_len(width: usize, height: usize) -> Result<usize> {
+    width
+        .checked_mul(height)
+        .filter(|pixels| (1..=3840 * 2160).contains(pixels))
+        .map(|pixels| pixels * 3)
+        .ok_or_else(|| Error::Protocol("Unsupported camera frame dimensions".into()))
+}
+
 /// RGB24 pixels in row order, or signed 16-bit interleaved audio samples.
 /// The timestamp uses the track's RTP clock (90 kHz for H.264).
 pub enum MediaFrame {
@@ -74,7 +83,7 @@ impl FrameDecoder {
                         continue;
                     };
                     let (width, height) = frame.dimensions();
-                    let mut rgb = vec![0; width * height * 3];
+                    let mut rgb = vec![0; rgb_len(width, height)?];
                     frame.write_rgb8(&mut rgb);
                     return Ok(Some(MediaFrame::Video {
                         timestamp: sample.packet_timestamp,
@@ -166,7 +175,7 @@ impl DecodedTrack {
                 .track
                 .read_rtp()
                 .await
-                .map_err(|e| Error::Protocol(format!("Camera track: {e}")))?;
+                .map_err(|_| Error::Protocol("Could not read camera track".into()))?;
             if let Some(frame) = self.decoder.decode(packet, self.sample_rate)? {
                 return Ok(frame);
             }
@@ -189,6 +198,14 @@ mod tests {
             },
             payload: bytes.to_vec().into(),
         }
+    }
+
+    #[test]
+    fn rgb_allocations_are_checked() {
+        assert_eq!(rgb_len(1920, 1080).unwrap(), 1920 * 1080 * 3);
+        assert!(rgb_len(0, 1080).is_err());
+        assert!(rgb_len(4096, 4096).is_err());
+        assert!(rgb_len(usize::MAX, 1080).is_err());
     }
 
     #[test]

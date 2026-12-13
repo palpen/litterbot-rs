@@ -10,7 +10,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest},
 };
 use uuid::Uuid;
@@ -227,11 +227,10 @@ async fn listen(
         .into_client_request()
         .map_err(|_| Error::Protocol("Invalid WebSocket URL".into()))?;
     if let Some(auth) = init.authorization_header {
-        request.headers_mut().insert(
-            "authorization",
-            auth.parse()
-                .map_err(|_| Error::Auth("Invalid token header".into()))?,
-        );
+        let mut value = reqwest::header::HeaderValue::from_str(&auth)
+            .map_err(|_| Error::Auth("Invalid token header".into()))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert("authorization", value);
     } else {
         request
             .headers_mut()
@@ -243,14 +242,21 @@ async fn listen(
             .parse()
             .unwrap(),
     );
-    let (mut ws, _) = timeout(Duration::from_secs(30), connect_async(request))
-        .await
-        .map_err(|_| Error::Protocol("Timed out connecting to update service".into()))?
-        .map_err(|_| Error::Protocol(format!("Could not connect to {family:?} update service")))?;
+    let (mut ws, _) = timeout(
+        Duration::from_secs(30),
+        connect_async_with_config(request, Some(crate::session::ws_config()), false),
+    )
+    .await
+    .map_err(|_| Error::Protocol("Timed out connecting to update service".into()))?
+    .map_err(|_| Error::Protocol(format!("Could not connect to {family:?} update service")))?;
     for frame in init.frames {
-        ws.send(Message::text(frame.to_string()))
-            .await
-            .map_err(|_| Error::Protocol("Subscription request failed".into()))?;
+        timeout(
+            Duration::from_secs(15),
+            ws.send(Message::text(frame.to_string())),
+        )
+        .await
+        .map_err(|_| Error::Protocol("Sending subscription timed out".into()))?
+        .map_err(|_| Error::Protocol("Subscription request failed".into()))?;
     }
     let stale = Duration::from_secs(if family == Family::LitterRobot3 {
         3600
@@ -263,16 +269,25 @@ async fn listen(
     {
         match frame.map_err(|_| Error::Protocol("Robot update connection interrupted".into()))? {
             Message::Text(text) => {
-                if let Ok(msg) = serde_json::from_str::<Value>(&text) {
-                    if msg["type"] == "error" || msg["type"] == "connection_error" {
-                        return Err(Error::Protocol(format!(
-                            "{family:?} update subscription was rejected"
-                        )));
-                    }
-                    for update in updates(family, msg, ids) {
-                        if tx.send(Ok(update)).await.is_err() {
-                            return Ok(());
-                        }
+                let msg: Value = serde_json::from_str(&text)
+                    .map_err(|_| Error::Protocol("Invalid update message".into()))?;
+                // A keepalive says nothing about the lifetime of individual
+                // operations. Recreate the family socket and all its operations
+                // if even one is terminated, including partial GraphQL failures.
+                if matches!(
+                    msg["type"].as_str(),
+                    Some("error" | "connection_error" | "complete")
+                ) || [&msg["errors"], &msg["payload"]["errors"]]
+                    .iter()
+                    .any(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                {
+                    return Err(Error::Protocol(format!(
+                        "{family:?} update subscription ended or was rejected"
+                    )));
+                }
+                for update in updates(family, msg, ids) {
+                    if tx.send(Ok(update)).await.is_err() {
+                        return Ok(());
                     }
                 }
             }

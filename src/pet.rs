@@ -54,7 +54,7 @@ async fn query(session: &Session, doc: String, vars: Value, key: &str) -> Result
 
 impl Pet {
     pub fn new(data: Value) -> Result<Self> {
-        if data["petId"].as_str().is_none() {
+        if data["petId"].as_str().is_none_or(|id| id.trim().is_empty()) {
             return Err(Error::Protocol("Pet profile has no petId".into()));
         }
         let weight_history = measurements(&data["weightHistory"]);
@@ -214,20 +214,40 @@ impl Pet {
         }
     }
     pub async fn fetch_for_user(session: &Session, user: &str) -> Result<Vec<Self>> {
+        Self::list(session, user, FIELDS).await
+    }
+
+    pub(crate) async fn fetch_summaries(session: &Session, user: &str) -> Result<Vec<Self>> {
+        Self::list(
+            session,
+            user,
+            "{ petId name type gender weight lastWeightReading breeds isActive }",
+        )
+        .await
+    }
+
+    async fn list(session: &Session, user: &str, fields: &str) -> Result<Vec<Self>> {
         let rows = query(
             session,
             format!(
-                "query GetPetsByUser($userId:String!) {{ getPetsByUser(userId:$userId) {FIELDS} }}"
+                "query GetPetsByUser($userId:String!) {{ getPetsByUser(userId:$userId) {fields} }}"
             ),
             json!({"userId":user}),
             "getPetsByUser",
         )
         .await?;
-        rows.as_array()
-            .into_iter()
-            .flatten()
-            .cloned()
-            .map(Self::new)
+        let mut ids = std::collections::HashSet::new();
+        let Value::Array(rows) = rows else {
+            return Err(Error::Protocol("Expected pet list".into()));
+        };
+        rows.into_iter()
+            .map(|row| {
+                let pet = Self::new(row)?;
+                if !ids.insert(pet.id().to_owned()) {
+                    return Err(Error::Protocol("Duplicate pet identifier".into()));
+                }
+                Ok(pet)
+            })
             .collect()
     }
     pub async fn fetch_by_id(session: &Session, id: &str) -> Result<Option<Self>> {

@@ -159,6 +159,13 @@ async fn commands_use_each_family_wire_format_and_validate_before_sending() {
         })
         .await;
         exchange(&listener, |r| {
+            assert_eq!(r.method, "GET");
+            let mut fresh = example(Family::LitterRobot5).data;
+            fresh["state"]["lastSeen"] = json!(Utc::now());
+            (200, fresh)
+        })
+        .await;
+        exchange(&listener, |r| {
             assert_eq!(r.method, "POST");
             assert!(r.path.ends_with("/commands"));
             assert_eq!(r.json, json!({"type":"CLEAN_CYCLE"}));
@@ -270,4 +277,334 @@ fn sparse_lr5_sleep_updates_preserve_unrelated_days_and_metadata() {
         json!({"dayOfWeek":0,"sleepTime":1410,"wakeTime":1440,"isEnabled":true})
     );
     assert_eq!(updated.as_array().unwrap().len(), 2);
+}
+
+fn ready(family: Family) -> Robot {
+    let mut robot = example(family);
+    let field = if family == Family::LitterRobot5 {
+        &mut robot.data["state"]
+    } else {
+        &mut robot.data
+    };
+    field["lastSeen"] = json!(Utc::now());
+    robot
+}
+
+#[test]
+fn cleaning_requires_known_consistent_fresh_sensor_data() {
+    for family in [
+        Family::LitterRobot3,
+        Family::LitterRobot4,
+        Family::LitterRobot5,
+    ] {
+        assert!(
+            example(family).cleaning_blocker().is_some(),
+            "stale {family:?}"
+        );
+        let robot = ready(family);
+        assert_eq!(robot.cleaning_blocker(), None, "{family:?}");
+        let mut invalid = robot.clone();
+        let field = if family == Family::LitterRobot5 {
+            &mut invalid.data["state"]
+        } else {
+            &mut invalid.data
+        };
+        field["lastSeen"] = json!(Utc::now() + Duration::hours(1));
+        assert!(invalid.cleaning_blocker().is_some());
+    }
+    for (key, value) in [
+        ("isOnline", json!("False")),
+        ("isOnline", json!("FALSE")),
+        ("isOnline", json!("unknown")),
+        ("isOnline", json!(2)),
+        ("catDetect", json!("Unknown")),
+        ("pinchStatus", json!("Fault")),
+        ("isBonnetRemoved", json!(true)),
+        ("isDrawerFull", json!(true)),
+        ("isDrawerRemoved", json!(true)),
+        ("powerStatus", json!("Off")),
+        ("displayCode", json!("DcCatDetect")),
+        ("statusIndicator", json!({"type":"CAT_DETECTED"})),
+        ("globeMotorFaultStatus", json!("FAULT_TIMEOUT")),
+    ] {
+        let mut robot = ready(Family::LitterRobot5);
+        robot.data["state"][key] = value;
+        assert!(robot.cleaning_blocker().is_some(), "{key}");
+        assert_ne!(robot.status_text(), "Ready", "{key}");
+    }
+    for key in [
+        "lastSeen",
+        "catDetect",
+        "pinchStatus",
+        "isDrawerFull",
+        "isBonnetRemoved",
+        "isOnline",
+    ] {
+        let mut robot = ready(Family::LitterRobot5);
+        robot.data["state"].as_object_mut().unwrap().remove(key);
+        assert!(robot.cleaning_blocker().is_some(), "missing {key}");
+    }
+    let mut robot = ready(Family::LitterRobot4);
+    robot.data["globeMotorFaultStatus"] = json!("FAULT_TIMEOUT");
+    assert_eq!(robot.status_text(), "Motor Fault");
+    assert!(robot.cleaning_blocker().is_some());
+    let mut robot = ready(Family::LitterRobot3);
+    robot.data["isDFITriggered"] = json!("unknown");
+    assert!(robot.cleaning_blocker().is_some());
+}
+
+#[tokio::test]
+async fn typed_and_dynamic_clean_commands_never_reuse_cached_readiness() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for family in [
+            Family::LitterRobot3,
+            Family::LitterRobot4,
+            Family::LitterRobot5,
+        ] {
+            for _ in 0..2 {
+                exchange(&listener, |r| {
+                    let mut response = ready(family).data;
+                    match family {
+                        Family::LitterRobot3 => {
+                            assert_eq!(r.method, "GET");
+                            response["unitStatus"] = json!("CD");
+                        }
+                        Family::LitterRobot4 => {
+                            assert!(r.json["query"].as_str().unwrap().starts_with("query "));
+                            response
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("isCatDetectPending");
+                            response = json!({"data":{"getLitterRobot4BySerial":response}});
+                        }
+                        Family::LitterRobot5 => {
+                            assert_eq!(r.method, "GET");
+                            response["state"]["powerStatus"] = json!("Off");
+                        }
+                        _ => unreachable!(),
+                    }
+                    (200, response)
+                })
+                .await;
+            }
+        }
+    });
+    for family in [
+        Family::LitterRobot3,
+        Family::LitterRobot4,
+        Family::LitterRobot5,
+    ] {
+        assert!(matches!(
+            ready(family).start_cleaning(&session).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            ready(family)
+                .execute(&session, "start_cleaning", &json!({}))
+                .await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    server.await.unwrap();
+}
+
+#[test]
+fn camera_and_privacy_status_do_not_assert_unreported_values() {
+    let mut robot = Robot::new(Family::LitterRobot5, json!({"serial":"robot"})).unwrap();
+    assert!(robot.status()["camera_audio_enabled"].is_null());
+    assert!(robot.status()["privacy_mode"].is_null());
+    robot.data["cameraAudioEnabled"] = json!(false);
+    robot.data["cameraAudioVerifiedAt"] = json!(Utc::now());
+    robot
+        .update(json!({"soundSettings":{"cameraAudioEnabled":true}}))
+        .unwrap();
+    assert!(robot.status()["camera_audio_enabled"].is_null());
+    assert!(robot.status()["camera_audio_verified_at"].is_string());
+    robot.data["cameraAudioEnabled"] = Value::Null;
+    robot
+        .update(json!({"soundSettings":{"cameraAudioEnabled":false}}))
+        .unwrap();
+    assert!(robot.status()["camera_audio_enabled"].is_null());
+}
+
+#[tokio::test]
+async fn lr5_firmware_does_not_claim_a_comparison() {
+    let mut robot = example(Family::LitterRobot5);
+    let session = Session::new(None).unwrap();
+    assert!(matches!(
+        robot.has_firmware_update(&session, true).await,
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        robot.get_latest_firmware(&session, true).await,
+        Err(Error::Unsupported(_))
+    ));
+    let details = robot.get_firmware_details(&session, false).await.unwrap();
+    assert!(details.get("latestFirmware").is_none());
+    assert_eq!(details["currentFirmware"]["espFirmwareVersion"], "v2.5.6");
+    assert!(details["updateAvailable"].is_null());
+}
+
+#[test]
+fn lr3_wall_clock_round_trips_and_rejects_dst_gaps_and_folds() {
+    let mut lr3 = example(Family::LitterRobot3);
+    let when = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+    let winter = when("2026-12-14T02:00:00Z");
+    assert!(lr3.lr3_sleep_timestamp(Some(1350), winter).is_err());
+    lr3.set_lr3_timezone(chrono_tz::America::Toronto);
+    for (now, expected) in [
+        (winter, "2026-12-14T03:30:00Z"),
+        (when("2026-07-10T12:00:00Z"), "2026-07-11T02:30:00Z"),
+    ] {
+        let stamp = lr3.lr3_sleep_timestamp(Some(1350), now).unwrap();
+        assert_eq!(stamp, when(expected).timestamp());
+        lr3.data["sleepModeTime"] = json!(stamp);
+        let day = &lr3.sleep_schedule().unwrap().days[0];
+        assert_eq!(day.sleep_time.to_string(), "22:30:00");
+        assert_eq!(day.wake_time.to_string(), "06:30:00");
+    }
+    assert!(
+        lr3.lr3_sleep_timestamp(Some(150), when("2026-03-08T12:00:00Z"))
+            .is_err()
+    );
+    assert!(
+        lr3.lr3_sleep_timestamp(Some(90), when("2026-11-01T12:00:00Z"))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn lr4_sync_copies_all_days_and_verifies_cloud_readback() {
+    let source = example(Family::LitterRobot4);
+    let mut target = source.clone();
+    target.data["serial"] = json!("target");
+    target.data["weekdaySleepModeEnabled"]["Saturday"]["isEnabled"] = json!(true);
+    target.data["weekdaySleepModeEnabled"]["Monday"]["wakeTime"] = json!(700);
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        exchange(&listener, |r| {
+            let vars = &r.json["variables"];
+            assert_eq!(vars["serial"], "target");
+            assert_eq!(vars["command"], "setSleepWakeTimes");
+            let sent: Value = serde_json::from_str(vars["value"].as_str().unwrap()).unwrap();
+            assert_eq!(sent["days"].as_array().unwrap().len(), 7);
+            assert_eq!(
+                sent["days"][0],
+                json!({"sleepMinutes":0,"wakeMinutes":510,"enabled":true})
+            );
+            assert_eq!(
+                sent["days"][1],
+                json!({"sleepMinutes":1410,"wakeMinutes":450,"enabled":true})
+            );
+            assert_eq!(
+                sent["days"][6],
+                json!({"sleepMinutes":1380,"wakeMinutes":510,"enabled":false})
+            );
+            (200, json!({"data":{"sendLitterRobot4Command":"sent"}}))
+        })
+        .await;
+        exchange(&listener, |r| {
+            assert_eq!(r.json["variables"]["serial"], "target");
+            let mut target = example(Family::LitterRobot4).data;
+            target["serial"] = json!("target");
+            (200, json!({"data":{"getLitterRobot4BySerial":target}}))
+        })
+        .await;
+    });
+    assert!(target.copy_sleep_schedule(&session, &source).await.unwrap());
+    assert_eq!(target.sleep_schedule(), source.sleep_schedule());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lr5_missing_day_inserted_and_mismatched_readback_is_an_error() {
+    let mut robot = example(Family::LitterRobot5);
+    robot.data["sleepSchedules"] =
+        json!([{"dayOfWeek":3,"isEnabled":false,"sleepTime":0,"wakeTime":0,"syncVersion":2}]);
+    let before = robot.data.clone();
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        exchange(&listener, |r| {
+            assert_eq!(r.method, "PATCH");
+            assert_eq!(r.json["sleepSchedules"][0]["syncVersion"], 2);
+            assert_eq!(
+                r.json["sleepSchedules"][1],
+                json!({"dayOfWeek":2,"isEnabled":true,"sleepTime":1215,"wakeTime":360})
+            );
+            (200, Value::Null)
+        })
+        .await;
+        exchange(&listener, |r| {
+            assert_eq!(r.method, "GET");
+            (200, before)
+        })
+        .await;
+    });
+    let result = robot
+        .execute(
+            &session,
+            "set_sleep_mode",
+            &json!({"enabled":true,"start_time":"20:15","wake_time":"06:00","day_of_week":2}),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Protocol(_))));
+    assert_eq!(robot.sleep_schedule().unwrap().days.len(), 1);
+    server.await.unwrap();
+}
+
+#[test]
+fn updates_cannot_switch_target_or_mix_another_devices_sensors() {
+    let mut lr3 = example(Family::LitterRobot3);
+    let original = lr3.id();
+    assert!(lr3.update(json!({"litterRobotId":"different"})).is_err());
+    assert_eq!(lr3.id(), original);
+    let mut lr5 = ready(Family::LitterRobot5);
+    let before = lr5.data.clone();
+    assert!(
+        lr5.update(json!({"state":{"serial":"different","isOnline":true}}))
+            .is_err()
+    );
+    assert_eq!(lr5.data, before);
+}
+
+#[test]
+fn visit_history_only_exposes_identifiers_for_visits() {
+    let rows = json!([
+        {"timestamp":"2025-01-01T00:00:00Z","type":"PET_VISIT","eventId":"visit","petId":"cat","cameraEventId":"private"},
+        {"timestamp":"2025-01-01T01:00:00Z","type":"PET_VISIT","eventId":"visit2","petVisit":{"petId":"cat2"}},
+        {"timestamp":"2025-01-01T02:00:00Z","type":"OFFLINE","eventId":"other","petId":"other"}
+    ]);
+    let result = api::activities(&rows, |v| display(&v["type"])).unwrap();
+    assert_eq!(result[0]["event_id"], "visit");
+    assert_eq!(result[0]["pet_id"], "cat");
+    assert!(result[0].get("cameraEventId").is_none());
+    assert_eq!(result[1]["pet_id"], "cat2");
+    assert!(result[2].get("event_id").is_none());
+    assert!(result[2].get("pet_id").is_none());
+    assert!(api::activities(&json!([{"timestamp":"invalid"}]), |_| "x".into()).is_err());
+}
+
+#[tokio::test]
+async fn lr4_command_acknowledgements_reject_unexpected_or_sensitive_messages() {
+    let (listener, session) = mock(Some(tokens(3600))).await;
+    let server = tokio::spawn(async move {
+        for message in [
+            "Error: private",
+            "private",
+            "command \"setClumpTime (0x02160007)\" sent",
+        ] {
+            exchange(&listener, |_| {
+                (200, json!({"data":{"sendLitterRobot4Command":message}}))
+            })
+            .await;
+        }
+    });
+    let mut lr4 = example(Family::LitterRobot4);
+    for _ in 0..2 {
+        let err = lr4.set_wait_time(&session, 7).await.unwrap_err();
+        assert!(!err.to_string().contains("private"));
+    }
+    assert!(lr4.set_wait_time(&session, 7).await.unwrap());
+    server.await.unwrap();
 }

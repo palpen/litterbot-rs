@@ -1,9 +1,11 @@
 //! MCP stdio entry point. Each line on standard output is one JSON-RPC message.
 mod catalog;
 mod compound;
+mod policy;
 mod tools;
+mod writes;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use catalog::TOOLS;
 use litterbot::Account;
@@ -49,6 +51,8 @@ fn tool_result(data: Value, structured: bool) -> Value {
 struct Server {
     account: Option<Account>,
     version: Option<String>,
+    policy: policy::Policy,
+    lr3_timezone: Option<chrono_tz::Tz>,
 }
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -56,7 +60,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 impl Server {
-    async fn account(&mut self) -> Result<&mut Account, String> {
+    async fn connect(&mut self) -> Result<(), String> {
         if self.account.is_none() {
             let credential = |key| {
                 std::env::var(key)
@@ -66,14 +70,12 @@ impl Server {
             };
             let username = credential("LITTER_ROBOT_USERNAME")?;
             let password = credential("LITTER_ROBOT_PASSWORD")?;
-            let mut account = Account::login(&username, &password).await.map_err(|_| {
+            let account = Account::login(&username, &password).await.map_err(|_| {
                 "Failed to connect to Litter-Robot account. Check credentials.".to_owned()
             })?;
-            account.load_robots().await.map_err(|e| e.to_string())?;
-            account.load_pets().await.map_err(|e| e.to_string())?;
             self.account = Some(account);
         }
-        Ok(self.account.as_mut().unwrap())
+        Ok(())
     }
 
     async fn reply(&mut self, message: Value) -> Option<Value> {
@@ -154,19 +156,28 @@ impl Server {
                 return Some(error(id, -32002, "Initialize the MCP session first."));
             }
             "tools/list" => {
-                json!({"tools":TOOLS.iter().map(|tool|tool.descriptor(structured)).collect::<Vec<_>>()})
+                json!({"tools":TOOLS.iter().filter(|t|self.policy.allows(t)).map(|tool|tool.descriptor(structured)).collect::<Vec<_>>()})
             }
             "tools/call" => {
                 let Some(tool) = TOOLS
                     .iter()
-                    .find(|t| Some(t.name) == params["name"].as_str())
+                    .find(|t| Some(t.name) == params["name"].as_str() && self.policy.allows(t))
                 else {
                     return Some(error(id, -32602, "Unknown tool name."));
                 };
                 let outcome = match tool.arguments(params.get("arguments")) {
                     Err(e) => Err(e),
-                    Ok(arguments) => match self.account().await {
-                        Ok(account) => tools::run(account, tool.name, arguments).await,
+                    Ok(arguments) => match self.connect().await {
+                        Ok(()) => {
+                            tools::run(
+                                self.account.as_mut().expect("connected"),
+                                tool,
+                                arguments,
+                                &mut self.policy,
+                                self.lr3_timezone,
+                            )
+                            .await
+                        }
                         Err(e) => Err(e),
                     },
                 };
@@ -191,13 +202,41 @@ impl Server {
     }
 }
 
+const MAX_FRAME: usize = 64 * 1024;
+
+fn read_frame(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
+    bytes.clear();
+    let n = input
+        .by_ref()
+        .take(MAX_FRAME as u64 + 1)
+        .read_until(b'\n', bytes)?;
+    if n > MAX_FRAME {
+        if bytes.last() != Some(&b'\n') {
+            input.skip_until(b'\n')?;
+        }
+        bytes.clear(); // a single parse error, then resume on the next line
+    }
+    Ok(n != 0)
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let mut server = Server::default();
+    let mut server = Server {
+        policy: policy::Policy::from_env()?,
+        lr3_timezone: std::env::var_os("LITTER_ROBOT_TIMEZONE")
+            .map(|name| {
+                name.to_str()
+                    .and_then(|zone| zone.parse().ok())
+                    .ok_or_else(|| io::Error::other("Invalid LITTER_ROBOT_TIMEZONE."))
+            })
+            .transpose()?,
+        ..Server::default()
+    };
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    for line in io::stdin().lock().lines() {
-        let line = line?;
-        let reply = match serde_json::from_str(&line) {
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    while read_frame(&mut input, &mut line)? {
+        let reply = match serde_json::from_slice(&line) {
             Ok(request) => server.reply(request).await,
             Err(_) => Some(error(&Value::Null, -32700, "Invalid JSON.")),
         };
@@ -217,7 +256,7 @@ mod tests {
     use litterbot::{Family, Robot, Session};
 
     #[tokio::test]
-    async fn cached_status_keeps_upstream_shape_when_refresh_fails() {
+    async fn cached_status_marks_unavailable_families() {
         // An unconnected session fails before sending HTTP. Exercise the stale-snapshot path.
         let mut account = Account::new(Session::new(None).unwrap());
         account.robots.push(
@@ -234,10 +273,13 @@ mod tests {
         let mut server = Server {
             account: Some(account),
             version: Some(VERSION.into()),
+            ..Server::default()
         };
         let reply = server.reply(json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_robots"}})).await.unwrap();
         assert_eq!(reply["result"]["isError"], false);
-        let robot = &reply["result"]["structuredContent"]["result"][0];
+        let data = &reply["result"]["structuredContent"];
+        assert_eq!(data["partial"], true);
+        let robot = &data["robots"][0];
         assert_eq!(robot["name"], "Straße");
         assert_eq!(robot["refresh_stale"], true);
         assert!(robot.get("panel_lock_enabled").is_none());
@@ -280,38 +322,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserves_action_errors_and_model_specific_setting_limits() {
-        let mut account = Account::new(Session::new(None).unwrap());
-        account.robots.push(Robot::new(Family::LitterRobot3,json!({"litterRobotSerial":"Ctrl-3","litterRobotId":3,"litterRobotNickname":"Downstairs","powerStatus":"AC","unitStatus":"RDY"})).unwrap());
-        assert!(
-            tools::run(&mut account, "reset_robot", json!({"robot":"Downstairs"}))
-                .await
-                .unwrap_err()
-                .contains("does not support remote reset")
-        );
-        assert!(
-            tools::run(
-                &mut account,
-                "set_wait_time",
-                json!({"robot":"3","minutes":25})
-            )
-            .await
-            .unwrap_err()
-            .contains("Invalid wait time 25 for Litter-Robot 3")
-        );
-        account.robots[0]
-            .update(json!({"powerStatus":"NC"}))
-            .unwrap();
-        assert_eq!(
-            tools::run(
-                &mut account,
-                "start_cleaning",
-                json!({"robot":"Downstairs"})
-            )
-            .await
-            .unwrap_err(),
-            "'Downstairs' is offline; cannot start cleaning."
-        );
+    async fn every_write_is_rejected_before_validation_or_login() {
+        let mut server = Server {
+            version: Some(VERSION.into()),
+            ..Server::default()
+        };
+        let mut count = 0;
+        for tool in TOOLS.iter().filter(|t| !t.read_only()) {
+            count += 1;
+            let request =
+                json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool.name}});
+            let reply = server.reply(request).await.unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{}", tool.name);
+        }
+        assert_eq!(count, 24);
+        assert!(server.account.is_none());
     }
 
     #[test]
